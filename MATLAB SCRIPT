@@ -1,0 +1,660 @@
+clc; clear;
+
+fprintf('\n\n=================================================================================\n');
+fprintf('                                   PART A: LOAD FLOW (IEC 60909)\n');
+fprintf('=================================================================================\n');
+
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% --------------------------
+%% Line Impedance Data: [From, To, R, X]
+%% --------------------------
+line_data = [
+    1 2 0.0100 0.0530;
+    1 3 0.0109 0.0483;
+    1 4 0.0120 0.0497;
+    2 4 0.0110 0.0512;
+    3 4 0.0125 0.0499
+];
+
+% Convert to MATLAB table and display it
+LineTable = array2table(line_data, 'VariableNames', {'From','To','R','X'});
+disp('Line Impedance Data (Ohmic):');
+disp(LineTable);
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% (Do NOT clc here, or you will erase the table output)
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+%% ---------------------------------------------------------INTRODUCTION SECTION------------------------------------------------------------------------
+
+fprintf('\nWe classify buses in a power system to determine what quantities are known and what we\n');
+fprintf('need to solve for during a load flow (power flow) analysis.\n\n');
+
+% Print the bus/type table (ASCII borders)
+fprintf('+-----+---------------+--------------------+--------------------+\n');
+fprintf('| %-3s | %-13s | %-18s | %-18s |\n', 'bus', 'type', 'known variables', 'unknown variables');
+fprintf('+-----+---------------+--------------------+--------------------+\n');
+fprintf('| %-3d | %-13s | %-18s | %-18s |\n', 1, 'Slack', '-', '-');
+fprintf('| %-3d | %-13s | %-18s | %-18s |\n', 2, 'PV (generatr)', 'P₂, V₂', 'δ₂, Q₂');
+fprintf('| %-3d | %-13s | %-18s | %-18s |\n', 3, 'PQ (load)',      'P₃, Q₃', 'δ₃, V₃');
+fprintf('| %-3d | %-13s | %-18s | %-18s |\n', 4, 'PQ (load)',      'P₄, Q₄', 'δ₄, V₄');
+fprintf('+-----+---------------+--------------------+--------------------+\n\n');
+
+% Notes
+fprintf('• For a PQ bus, we need to calculate both voltage magnitude and angle.\n\n');
+fprintf('• For a PV bus, we calculate only the angle and reactive power.\n\n');
+fprintf('• The slack bus serves as a phase reference and absorbs the difference\n');
+fprintf('  in generation/load mismatches.\n\n');
+
+%% ------------------------------------------------------END INTRODUCTION SECTION-----------------------------------------------------------------------
+
+
+
+
+%% ----------------------------------------------------CONTRUCTING THE Y-BUS MATRIX----------------------------------------------------------------------
+n_bus = 4;
+Ybus  = zeros(n_bus);
+
+% --------------------------
+% Construct Y-Bus
+% --------------------------
+
+fprintf(' FORMING THE Y-BUS MATRIX :\n\n');
+
+fprintf('Using the inspection method:\n\n');
+
+fprintf('  (1) For the self-admittance or diagonal elements:\n\n');
+fprintf('      Yii = Σ (Yij)   at bus i\n');
+fprintf('             j=1..n\n\n');
+
+fprintf('  (2) For the mutual-admittance or off-diagonal elements:\n\n');
+fprintf('      Yij = -(line admittance between i and j)\n');
+
+
+for k = 1:size(line_data,1)
+    i = line_data(k,1);
+    j = line_data(k,2);
+    R = line_data(k,3);
+    X = line_data(k,4);
+    Z = complex(R, X);
+    y = 1 / Z;
+    Ybus(i,j) = Ybus(i,j) - y;
+    Ybus(j,i) = Ybus(j,i) - y;
+    Ybus(i,i) = Ybus(i,i) + y;
+    Ybus(j,j) = Ybus(j,j) + y;
+end
+
+% --------------------------
+% Display in Rectangular Form
+% --------------------------
+fprintf('\nY-Bus Matrix (Rectangular Form):\n');
+fprintf('   (Real) + j(Imag)\n\n');
+for i = 1:n_bus
+    for j = 1:n_bus
+        fprintf('%10.4f%+10.4fj\t', real(Ybus(i,j)), imag(Ybus(i,j)));
+    end
+    fprintf('\n');
+end
+
+% --------------------------
+% Display in Polar Form
+% --------------------------
+fprintf('\nY-Bus Matrix (Polar Form - Magnitude ∠ Angle in degrees):\n\n');
+for i = 1:n_bus
+    for j = 1:n_bus
+        fprintf('%10.4f ∠ %7.2f°\t', abs(Ybus(i,j)), angle(Ybus(i,j))*180/pi);
+    end
+    fprintf('\n');
+end
+
+%% ---------------------------------------------------- END CONTRUCTING THE Y-BUS MATRIX----------------------------------------------------------------
+
+
+
+
+
+%% ------------------------------------------------- SPECITYING THE SYSTEM RELATED PARAMETERS-----------------------------------------------------------
+
+%% Assumed Flat Start Voltages
+V = [1.01+0j, 1.00+0j, 1.00+0j, 1.00+0j];
+
+%% Specified Power (P_spec and Q_spec) based on S_base = 150 MVA
+S_base = 150;
+P_gen_MW   = [0, 100, 0, 0];
+Q_gen_MVar = [0,  50, 0, 0];
+P_load_MW   = [0, 75, 79, 85];
+Q_load_MVar = [0, 50, 25, 40];
+
+P_spec = (P_gen_MW   - P_load_MW)   / S_base;
+Q_spec = (Q_gen_MVar - Q_load_MVar) / S_base;
+P_spec(1) = NaN;  Q_spec(1) = NaN;   % Slack bus
+
+% PV bus 2 reactive limits (±0.5*P rating in pu)
+Qmax_pu = +0.5 * (P_gen_MW(2) / S_base);
+Qmin_pu = -0.5 * (P_gen_MW(2) / S_base);
+
+%% INITIAL MISMATCH (single evaluation before iterations)
+DeltaP = zeros(n_bus,1);
+DeltaQ = zeros(n_bus,1);
+for bus = 2:n_bus
+    I = Ybus(bus,:) * V.';
+    S = V(bus) * conj(I);
+    DeltaP(bus) = P_spec(bus) - real(S);
+    DeltaQ(bus) = Q_spec(bus) - imag(S);
+end
+
+%% Convergence parameters
+eps_tol   = 1e-6;
+max_iter  = 100;
+converged = false;
+
+% Keep history if desired (not printed)
+iter_history = struct('iter',{}, 'maxMismatch',{}, 'V',{}, 'DeltaP',{}, 'DeltaQ',{});
+
+% Verbosity control
+show_full_detail_first_iter = true;
+
+%% -------------------------------------------------END SPECITYING THE SYSTEM RELATED PARAMETERS------------------------------------------------------
+
+
+
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%%                                                          ITERATIVE NEWTON-RAPHSON LOOP
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+for iter = 1:max_iter
+
+    %% --- Step A: Compute current mismatches (ΔP, ΔQ) with current V
+
+
+    DeltaP = zeros(n_bus,1);
+    DeltaQ = zeros(n_bus,1);
+    P_calc = zeros(n_bus,1);
+    Q_calc = zeros(n_bus,1);
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc(bus) = real(S);
+        Q_calc(bus) = imag(S);
+        DeltaP(bus) = P_spec(bus) - P_calc(bus);
+        DeltaQ(bus) = Q_spec(bus) - Q_calc(bus);
+    end
+
+    % Build mismatch vector in ordering [ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4]
+    mism_vec    = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    maxMismatch = max(abs(mism_vec));
+
+    % Save (not printed)
+    iter_history(end+1).iter        = iter;
+    iter_history(end).maxMismatch   = maxMismatch;
+    iter_history(end).V             = V;
+    iter_history(end).DeltaP        = DeltaP;
+    iter_history(end).DeltaQ        = DeltaQ;
+
+    %% Print control
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n================================== Iteration %d (FULL DETAIL) ==================================\n\n', iter);
+
+        fprintf('[STEP A] INJECTED POWERS & INITIAL MISMATCHES:\n\n');
+
+
+fprintf('The mathematical formulation of the real power injected at bus i:\n\n');
+fprintf('   P_i^calc = sum_{j=1}^n ( V_i * V_j * Y_ij * cos(delta_i + delta_j - theta_ij) )\n\n');
+fprintf('   V_i   = voltage magnitude at i\n');
+fprintf('   V_j   = voltage magnitude at j\n');
+fprintf('   Y_ij  = magnitude of admittance between bus i and j\n');
+fprintf('   delta_i = voltage angle at bus i\n');
+fprintf('   delta_j = voltage angle at bus j\n');
+fprintf('   theta_ij = angle of admittance Y_ij\n\n');
+
+fprintf('The mathematical formulation of the reactive power injected at bus i:\n\n');
+fprintf('   Q_i^calc = sum_{j=1}^n ( V_i * V_j * Y_ij * sin(delta_i + delta_j - theta_ij) )\n\n');
+
+fprintf('The mathematical formulation of the mismatch, requires us to take into consideration these factors, that is,:\n\n');
+fprintf('   we''ll convert our specified power values (MW & MVAr) from the table into p.u.\n');
+
+fprintf('   We use the S-base to convert all MW (P) and MVAr (Q) values:\n\n');
+fprintf('   P_p.u = P_MW / S_base     and     Q_p.u = Q_MVAr / S_base\n');
+
+fprintf('   P^spec = P_gen - P_load   and     Q^spec = Q_gen - Q_load\n\n');
+
+fprintf('Then applying the above questions, we get the following:\n\n');
+
+        for bus = 2:n_bus
+            fprintf(' Bus %d: P_calc = %.6f pu, Q_calc = %.6f pu, ΔP = %.6e, ΔQ = %.6e\n', ...
+                bus, P_calc(bus), Q_calc(bus), DeltaP(bus), DeltaQ(bus));
+        end
+
+%% ------------------------------------------------- LITERATURE RELATED TO Q LIMIT CHECKS ------------------------------------------------------
+
+        fprintf('\n[STEP B] REACTIVE POWER CHECKS\n\n');
+        fprintf(['ASSUMED REACTIVE POWER LIMITS FOR BUS 2 GENERATOR\n\n', ...
+                 'Since the reactive power limits Qmin and Qmax were not explicitly provided for the generator\n', ...
+                 'at Bus 2, we adopt an industry-standard approximation commonly used in power flow studies.\n', ...
+                 'According to the Iowa State University EE553 Power Flow module, generator capability curves\n', ...
+                 'indicate that the available reactive power decreases as the real power output increases.\n', ...
+                 'In the absence of detailed capability curves, the document suggests modeling reactive limits\n', ...
+                 'using a conservative fixed band. Specifically, the limits are approximated by the formula:\n', ...
+                 'Qmin = -0.5 × P and Qmax = +0.5 × P, where P is the rated real power output.\n', ...
+                 'This simplification results in a rectangular reactive capability region around P.\n', ...
+                 '(see Fig. T7.1, "Generator Capability Curve and Approximate Reactive Limits").\n\n', ...
+                 'Reference:\n', ...
+                 'Iowa State University, EE 553: Power Flow Module. Available at:\n', ...
+                 'https://home.engineering.iastate.edu/~jdm/ee553/PowerFlow.pdf\n\n']);
+
+        fprintf('Therefore conducting the Q-limit check on Bus 2:\n');
+        fprintf(' Q2 = %.6f pu, Qmin = %.6f pu, Qmax = %.6f pu\n', Q_calc(2), Qmin_pu, Qmax_pu);
+        if Q_calc(2) >= Qmin_pu && Q_calc(2) <= Qmax_pu
+            fprintf(' Therefore, Q2 within the limits and as of such, the PV bus valid)\n');
+        else
+            fprintf('->Q2 outside limits (treat as PQ or adjust)\n');
+        end
+
+        fprintf('\nCurrent max mismatch = %.6e\n', maxMismatch);
+    else
+        % Compact progress line
+        fprintf('Iter %d: max mismatch = %.6e\n', iter, maxMismatch);
+    end
+
+
+%% -------------------------------------------------END LITERATURE RELATED TO Q LIMIT CHECKS ------------------------------------------------------
+
+
+
+
+
+%% -----------------------------------------------------COMPUTING THE JACOBIAN MATRIX --------------------------------------------------------------
+
+    %% --- Step B: Convergence check BEFORE Jacobian
+    if maxMismatch < eps_tol
+        converged = true;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf('\n[CONVERGED BEFORE UPDATE] Iteration %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch);
+        end
+        break;
+    end
+
+    %% --- Step C: Compute Jacobian J
+    delta = angle(V); Vm = abs(V);
+    G = real(Ybus); B = imag(Ybus);
+    PQ    = [3 4];
+    PV_PQ = [2 3 4];
+    nPQ = length(PQ); nAngle = length(PV_PQ);
+    J1 = zeros(nAngle); J2 = zeros(nAngle, nPQ);
+    J3 = zeros(nPQ, nAngle); J4 = zeros(nPQ);
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                    end
+                end
+                J1(i,j) = -sum_term;
+            else
+                J1(i,j) = Vm(m)*Vm(n)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                end
+                J2(i,j) = 2*Vm(m)*sum_term;
+            else
+                J2(i,j) = Vm(m)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                    end
+                end
+                J3(i,j) = sum_term;
+            else
+                J3(i,j) = -Vm(m)*Vm(n)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                end
+                J4(i,j) = -2*Vm(m)*B(m,m) - sum_term;
+            else
+                J4(i,j) = -Vm(m)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+    J = [J1 J2; J3 J4];
+
+    % ---- Jacobian literature EXACTLY as given ----
+    if iter == 1 && show_full_detail_first_iter
+       fprintf('\n---BEFORE GOING TO STEP C, HERE ARE NOTES RELATED TO THE JACOBIAN---\n');
+        fprintf('\nJacobian Matrix [ΔP; ΔQ] = J × [Δδ; ΔV]:\n\n');
+        fprintf('State vector: x = [ δ2 δ3 δ4 |V3| |V4| ]\n');
+        fprintf('Mismatch vec: Δ = [ ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4 ]\n\n');
+        fprintf('Jacobian layout: \n\n');
+        fprintf('[ ∂ΔP2/∂δ2 ∂ΔP2/∂δ3 ∂ΔP2/∂δ4 ∂ΔP2/∂|V3| ∂ΔP2/∂|V4| ]\n');
+        fprintf('[ ∂ΔP3/∂δ2 ∂ΔP3/∂δ3 ∂ΔP3/∂δ4 ∂ΔP3/∂|V3| ∂ΔP3/∂|V4| ]\n');
+        fprintf('[ ∂ΔP4/∂δ2 ∂ΔP4/∂δ3 ∂ΔP4/∂δ4 ∂ΔP4/∂|V3| ∂ΔP4/∂|V4| ]\n');
+        fprintf('[ ∂ΔQ3/∂δ2 ∂ΔQ3/∂δ3 ∂ΔQ3/∂δ4 ∂ΔQ3/∂|V3| ∂ΔQ3/∂|V4| ]\n');
+        fprintf('[ ∂ΔQ4/∂δ2 ∂ΔQ4/∂δ3 ∂ΔQ4/∂δ4 ∂ΔQ4/∂|V3| ∂ΔQ4/∂|V4| ]\n\n');
+
+        fprintf('[Step C] NUMERICAL JACOBIAN (J):\n\n');
+        disp(J);
+    end
+
+%% ----------------------------------------------------- END COMPUTING THE JACOBIAN MATRIX --------------------------------------------------------------
+
+
+
+
+
+%% --------------------------------------------------------- COMPUTING THE MISMATCHES --------------------------------------------------------------------
+
+
+    %% --- Step D: Solve J * dx = mism (Cramer's rule)
+    mism = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    [nJrow, nJcol] = size(J);
+    if nJrow ~= nJcol, error('Jacobian J must be square.'); end
+    if length(mism) ~= nJrow, error('Mismatch vector length must equal Jacobian size.'); end
+
+    detJ = det(J);
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] SOLVING J Δx = Δ USING Cramer''s RULE (dx values not yet applied):\n\n');
+        fprintf(' det(J) = %.6e\n', detJ);
+        if abs(detJ) < 1e-12
+            warning(' det(J) is extremely small — Cramer''s rule may be numerically unstable.');
+        end
+    end
+
+    dx = zeros(nJrow,1);
+    for col = 1:nJcol
+        Ji = J; Ji(:,col) = mism;
+        detJi = det(Ji);
+        dx(col) = detJi / detJ;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' dx(%d) = %.6e\n', col, dx(col));
+        end
+    end
+
+    % Map dx into state increments
+    d_delta2 = dx(1); d_delta3 = dx(2); d_delta4 = dx(3);
+    d_V3     = dx(4); d_V4     = dx(5);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] SOLUTION FOR THE STATE VECTORS:\n\n');
+        fprintf(' dδ2 = %.8f rad, dδ3 = %.8f rad, dδ4 = %.8f rad\n', d_delta2, d_delta3, d_delta4);
+        fprintf(' d|V3| = %.8f pu, d|V4| = %.8f pu\n', d_V3, d_V4);
+    end
+
+%% ---------------------------------------------------------END COMPUTING THE MISMATCHES ----------------------------------------------------------------
+
+
+
+
+%% ---------------------------------------------------------WORKING AROUND THE MISMATCHES ----------------------------------------------------------------
+
+    %% --- Step E: Update state variables
+    delta = angle(V); Vm = abs(V);
+    delta(2) = delta(2) + d_delta2;
+    delta(3) = delta(3) + d_delta3;
+    delta(4) = delta(4) + d_delta4;
+    Vm(3)    = Vm(3)  + d_V3;
+    Vm(4)    = Vm(4)  + d_V4;
+
+    for b = 1:n_bus
+        V(b) = Vm(b) * exp(1j*delta(b));
+    end
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step E] UPDATED STATE AFTER APPLYING dx:\n\n');
+        for b = 1:n_bus
+            fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+        end
+    end
+
+    %% --- Step F: Recompute mismatches (verification) after update
+    DeltaP_new = zeros(n_bus,1); DeltaQ_new = zeros(n_bus,1);
+    P_calc_new = zeros(n_bus,1); Q_calc_new = zeros(n_bus,1);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step F] VERIFICATION: RECOMPUTING INJECTIONS WITH UPDATING V\n\n');
+        fprintf('we must also alter our previous approximations for δ2, δ3, |V2|\n');
+        fprintf('Unknown Value_{new} = Unknown Value_{old} + Solved Δvalue\n\n');
+
+    end
+
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc_new(bus) = real(S);
+        Q_calc_new(bus) = imag(S);
+        DeltaP_new(bus) = P_spec(bus) - P_calc_new(bus);
+        DeltaQ_new(bus) = Q_spec(bus) - Q_calc_new(bus);
+
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' Bus %d: P_new = %.6f, Q_new = %.6f, ΔP_new = %.6e, ΔQ_new = %.6e\n', ...
+                bus, P_calc_new(bus), Q_calc_new(bus), DeltaP_new(bus), DeltaQ_new(bus));
+        end
+    end
+
+    mism_vec_new    = [DeltaP_new(2); DeltaP_new(3); DeltaP_new(4); DeltaQ_new(3); DeltaQ_new(4)];
+    maxMismatch_new = max(abs(mism_vec_new));
+
+%% ---------------------------------------------------------END WORKING AROUND THE MISMATCHES -------------------------------------------------------------
+
+
+
+
+
+%% -------------------------------------------------------------CONVERGENCE LITERATURE --------------------------------------------------------------------
+
+    % ---- Convergence literature ----
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\nNOW WE NEED TO CONDUCT THE CONVERGENCE CHECK  \n');
+
+        fprintf(['\nSince the Newton-Raphson method relies on multiple iterations to solve the\n' ...
+                 'nonlinear power flow equations, the solutions are just approximations and\n' ...
+                 'there needs to be a convergence check in order to determine if the solution\n' ...
+                 'is within the acceptable tolerances.\n\n']);
+
+        fprintf(['To do this, we need to formulate a well-defined stopping criterion, that is,\n' ...
+                 'a well-defined epsilon (ε) value:\n\n']);
+
+        fprintf(['According to the IEEE Standard 3002.2-2018 ("Recommended Practice for Conducting\n' ...
+                 'Load-Flow Studies and Analysis of Industrial and Commercial Power Systems"), the\n' ...
+                 'power mismatch tolerance is generally specified in the range of 0.01 to 0.0001\n' ...
+                 'per unit on the system MVA base.\n' ...
+                 'Reference: https://www.researchgate.net/profile/Debrayan-Bravo-Hidalgo/post/\n' ...
+                 'PV_system_power_generated/attachment/61ae8830b3729f0f61984617/AS%%3A1098138710478849%%401638828079845/\n' ...
+                 'download/IEEE+Recommended+Practice+for+Conducting+Load-Flow+Studies+and+Analysis+of+Industrial+and+\n' ...
+                 'Commercial+Power+Systems.pdf\n\n']);
+
+        fprintf('Therefore, in our case, the iterative process will be considered converged when ε is 1e-6:\n\n');
+        fprintf('max_i (|%cP_i|, |%cQ_i|) < %.0e\n\n', char(916), char(916), 1e-6);
+    end
+
+    % Post-Update Convergence Check (after Step F)
+    if maxMismatch_new < eps_tol
+        converged = true;
+        fprintf('Converged at iter %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch_new);
+        break;
+    end
+    % loop continues with compact line already printed at top
+end % for iter
+
+%% -------------------------------------------------------------END CONVERGENCE LITERATURE ----------------------------------------------------------------
+
+
+%% ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+%%                                                               FINAL RESULTS & SUMMARY
+%% ---------------------------------------------------------------------------------------------------------------------------------------------------------
+if ~converged
+    fprintf('\nDid not converge within %d iterations. Final max mismatch = %.6e\n', max_iter, maxMismatch_new);
+    warning('Did not converge within %d iterations. Final max mismatch = %.6e', max_iter, maxMismatch_new);
+else
+    fprintf('\nConverged in %d iterations. Final max mismatch = %.6e\n', iter, maxMismatch_new);
+end
+
+fprintf('\n[FINAL BUS VOLTAGES]\n');
+for b = 1:n_bus
+    fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+end
+
+% (Iteration history summary intentionally omitted)
+
+% --- Bus power injections from final V ---
+S = zeros(1, n_bus);
+for k = 1:n_bus
+    S(k) = V(k) * conj(Ybus(k,:) * V.');  % Vk * conj(sum_j Y_kj * Vj)
+end
+P = real(S); 
+Q = imag(S);
+
+fprintf('\n[BUS INJECTIONS]\n');
+for k = 1:n_bus
+    fprintf('Bus %d: P = %.6f pu (%.3f MW), Q = %.6f pu (%.3f MVAr)\n', ...
+        k, P(k), P(k)*S_base, Q(k), Q(k)*S_base);
+end  % <-- THIS was missing
+
+% (optional quick check)
+fprintf('\n[POWER BALANCE CHECK] ΣP = %.6f pu (%.3f MW), ΣQ = %.6f pu (%.3f MVAr)\n', ...
+        sum(P), sum(P)*S_base, sum(Q), sum(Q)*S_base);
+
+
+%% ===================================== PART B: SHORT CIRCUIT STUDY (IEC 60909) =====================================
+fprintf('\n\n=================================================================================\n');
+fprintf('                                   PART B: SHORT CIRCUIT STUDY (IEC 60909)\n');
+fprintf('=================================================================================\n');
+
+% --------------------------- User Inputs (EDIT to your study) ---------------------------
+target_bus      = 1;                % We only report results for THIS bus (BUS 1)
+Un_kV           = 132;              % nominal L-L voltage [kV] (scalar or 1×n_bus)
+c_max           = 1.10;             % IEC voltage factor for MAX Ik"
+c_min           = 1.00;             % IEC voltage factor for MIN Ik"
+Zf_ohm          = complex(20,40);   % GIVEN fault impedance: 20 + j40 ohm (series at fault)
+R_scale_min     = 1.20;             % increase only R for MIN case (hot conductors)
+Ssc_source_MVA  = 7200;             % grid short-circuit power behind slack (Bus 1)
+
+% --------------------------- Voltage vector in volts ---------------------------
+if isscalar(Un_kV)
+    Un_V = repmat(Un_kV*1e3, 1, n_bus);
+else
+    Un_V = Un_kV(:).'*1e3;
+    if numel(Un_V) ~= n_bus
+        error('Un_kV must be scalar or length n_bus (%d).', n_bus);
+    end
+end
+
+% --------------------------- Sanity: finite source level ----------------------
+if ~(isnumeric(Ssc_source_MVA) && isfinite(Ssc_source_MVA) && Ssc_source_MVA > 0)
+    warning('Ssc_source_MVA must be > 0. Using 3000 MVA as default.'); 
+    Ssc_source_MVA = 3000;
+end
+
+% --------------------------- Build SC Y-bus: MAX case -------------------------
+Ybus_sc_max = zeros(n_bus);
+for kk = 1:size(line_data,1)
+    i = line_data(kk,1); j = line_data(kk,2);
+    R = line_data(kk,3); X = line_data(kk,4);
+    Zij = complex(R,X); yij = 1/Zij;
+    Ybus_sc_max(i,j) = Ybus_sc_max(i,j) - yij;
+    Ybus_sc_max(j,i) = Ybus_sc_max(j,i) - yij;
+    Ybus_sc_max(i,i) = Ybus_sc_max(i,i) + yij;
+    Ybus_sc_max(j,j) = Ybus_sc_max(j,j) + yij;
+end
+
+% --------------------------- Build SC Y-bus: MIN case (R hotter) -------------
+Ybus_sc_min = zeros(n_bus);
+for kk = 1:size(line_data,1)
+    i = line_data(kk,1); j = line_data(kk,2);
+    R = line_data(kk,3)*R_scale_min; X = line_data(kk,4);
+    Zij = complex(R,X); yij = 1/Zij;
+    Ybus_sc_min(i,j) = Ybus_sc_min(i,j) - yij;
+    Ybus_sc_min(j,i) = Ybus_sc_min(j,i) - yij;
+    Ybus_sc_min(i,i) = Ybus_sc_min(i,i) + yij;
+    Ybus_sc_min(j,j) = Ybus_sc_min(j,j) + yij;
+end
+
+% --------------------------- Add Thevenin source at Slack (Bus 1) ------------
+% Zs(ohm) = (kV^2)/MVA   [uses Bus-1 nominal voltage]
+Zs_ohm = ( (Un_V(1)/1e3)^2 ) / Ssc_source_MVA;
+Ybus_sc_max(1,1) = Ybus_sc_max(1,1) + 1/Zs_ohm;
+Ybus_sc_min(1,1) = Ybus_sc_min(1,1) + 1/Zs_ohm;
+
+% --------------------------- Thevenin impedances (Z-bus diagonals) -----------
+Zbus_max = inv(Ybus_sc_max);
+Zbus_min = inv(Ybus_sc_min);
+Zth_max  = diag(Zbus_max).';
+Zth_min  = diag(Zbus_min).';
+
+% --------------------------- Bus-1 totals incl. fault impedance --------------
+Ztot_max_bus1 = Zth_max(target_bus) + Zf_ohm;
+Ztot_min_bus1 = Zth_min(target_bus) + Zf_ohm;
+
+% --------------------------- IEC 60909 initial Ik" at Bus 1 ------------------
+Ik_max_bus1_A = (c_max * Un_V(target_bus)) / (sqrt(3) * abs(Ztot_max_bus1));
+Ik_min_bus1_A = (c_min * Un_V(target_bus)) / (sqrt(3) * abs(Ztot_min_bus1));
+
+% Short-circuit powers
+Sk_max_bus1_MVA = (sqrt(3) * Un_V(target_bus) * Ik_max_bus1_A) / 1e6;
+Sk_min_bus1_MVA = (sqrt(3) * Un_V(target_bus) * Ik_min_bus1_A) / 1e6;
+
+% --------------------------------- REPORT ------------------------------------
+fprintf('\nINPUTS\n');
+fprintf('  Target bus: %d\n', target_bus);
+fprintf('  Un (kV): %.3f   |   c_max: %.2f   c_min: %.2f\n', Un_V(target_bus)/1e3, c_max, c_min);
+fprintf('  Zf (ohm): %.3f%+ .3fj   |   Ssc at slack (MVA): %.1f   |   R_scale_min: %.2f\n', ...
+        real(Zf_ohm), imag(Zf_ohm), Ssc_source_MVA, R_scale_min);
+fprintf('  Zs at slack (ohm): %.6f\n', Zs_ohm);
+
+fprintf('\nTHEVENIN EQUIVALENTS (at Bus %d)\n', target_bus);
+fprintf('  Z_th MAX: % .6f %+.6fj  ohm\n', real(Zth_max(target_bus)), imag(Zth_max(target_bus)));
+fprintf('  Z_th MIN: % .6f %+.6fj  ohm\n', real(Zth_min(target_bus)), imag(Zth_min(target_bus)));
+fprintf('  Z_total incl. Zf (MAX): % .6f %+.6fj  ohm\n', real(Ztot_max_bus1), imag(Ztot_max_bus1));
+fprintf('  Z_total incl. Zf (MIN): % .6f %+.6fj  ohm\n', real(Ztot_min_bus1), imag(Ztot_min_bus1));
+
+fprintf('\nRESULTS (BUS %d ONLY)\n', target_bus);
+fprintf('+--------------------------+------------+--------------+--------------+\n');
+fprintf('| Quantity                 |   Unit     |   MAX case   |   MIN case   |\n');
+fprintf('+--------------------------+------------+--------------+--------------+\n');
+fprintf('| Ik" (initial 3phi)       |    kA      | %12.3f | %12.3f |\n', Ik_max_bus1_A/1e3, Ik_min_bus1_A/1e3);
+fprintf('| Sk" (short-circ power)   |    MVA     | %12.3f | %12.3f |\n', Sk_max_bus1_MVA,   Sk_min_bus1_MVA);
+fprintf('+--------------------------+------------+--------------+--------------+\n');
+
+% R/X (useful if later computing peak i_p = kappa*sqrt(2)*Ik")
+Rx_max = real(Zth_max(target_bus)); Xx_max = imag(Zth_max(target_bus));
+fprintf('\nR/X at Bus %d (MAX-case Z_th): %.4f\n', target_bus, Rx_max / max(eps, abs(Xx_max)));
+fprintf('---------------------------------------------------------------------------------\n');
+
+
+
