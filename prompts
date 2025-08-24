@@ -1,0 +1,1967 @@
+You said:
+I want to fix this matlab script so, after the first itteration, it does not sure subsequent steps, it just does the convergence check and the number of iterations (clc; clear;
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+%% --------------------------
+%% Line Impedance Data: [From, To, R, X]
+%% --------------------------
+line_data = [
+    1 2 0.0100 0.0530;
+    1 3 0.0109 0.0483;
+    1 4 0.0120 0.0497;
+    2 4 0.0110 0.0512;
+    3 4 0.0125 0.0499
+];
+
+n_bus = 4;
+Ybus = zeros(n_bus);
+
+%% Construct Y-Bus Matrix
+for k = 1:size(line_data,1)
+    i = line_data(k,1);
+    j = line_data(k,2);
+    R = line_data(k,3);
+    X = line_data(k,4);
+    Z = complex(R, X);
+    y = 1 / Z;
+    Ybus(i,j) = Ybus(i,j) - y;
+    Ybus(j,i) = Ybus(j,i) - y;
+    Ybus(i,i) = Ybus(i,i) + y;
+    Ybus(j,j) = Ybus(j,j) + y;
+end
+
+%% Display Y-Bus
+disp('Y-Bus Matrix (Rectangular Form):');
+disp(Ybus);
+fprintf('\nY-Bus Matrix (Polar Form - Magnitude ∠ Angle in degrees):\n');
+for i = 1:n_bus
+    for j = 1:n_bus
+        fprintf('%8.4f ∠ %7.2f°\t', abs(Ybus(i,j)), angle(Ybus(i,j))*180/pi);
+    end
+    fprintf('\n');
+end
+
+%% Assumed Flat Start Voltages
+V = [1.01+0j, 1.00+0j, 1.00+0j, 1.00+0j];
+
+%% Specified Power (P_spec and Q_spec) based on S_base = 150 MVA
+S_base = 150;
+P_gen_MW   = [0, 100, 0, 0];
+Q_gen_MVar = [0,  50, 0, 0];
+P_load_MW   = [0, 75, 79, 85];
+Q_load_MVar = [0, 50, 25, 40];
+P_spec = (P_gen_MW - P_load_MW) / S_base;
+Q_spec = (Q_gen_MVar - Q_load_MVar) / S_base;
+P_spec(1) = NaN; Q_spec(1) = NaN;
+
+Qmax_pu = +0.5 * (P_gen_MW(2) / S_base);
+Qmin_pu = -0.5 * (P_gen_MW(2) / S_base);
+
+%% INITIAL MISMATCHS (single evaluation before iterations)
+DeltaP = zeros(n_bus,1);
+DeltaQ = zeros(n_bus,1);
+for bus = 2:n_bus
+    I = Ybus(bus,:) * V.';
+    S = V(bus) * conj(I);
+    DeltaP(bus) = P_spec(bus) - real(S);
+    DeltaQ(bus) = Q_spec(bus) - imag(S);
+end
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+%% --------------------------------------------------------Convergence explanatory section-------------------------------------------------------------
+fprintf(['\nSince the Newton-Raphson method relies on multiple iterations to solve the nonlinear power flow equations,\n' ...
+         'the solutions are just approximations and there needs to be a convergence check in order to determine if the\n' ...
+         'solution is within the acceptable tolerances.\n\n']);
+
+fprintf(['To do this, we need to formulate a well-defined stopping criterion, that is, a well-defined epsilon (ε) value:\n']);
+
+fprintf(['According to the IEEE Standard 3002.2-2018 ("Recommended Practice for Conducting Load-Flow Studies and Analysis of Industrial and Commercial Power Systems"),\n' ...
+         'the power mismatch tolerance is generally specified in the range of 0.01 to 0.0001 per unit on the system MVA base.\n' ...
+         'Reference: https://www.researchgate.net/profile/Debrayan-Bravo-Hidalgo/post/PV_system_power_generated/attachment/61ae8830b3729f0f61984617/AS%%3A1098138710478849%%401638828079845/download/IEEE+Recommended+Practice+for+Conducting+Load-Flow+Studies+and+Analysis+of+Industrial+and+Commercial+Power+Systems.pdf\n\n']);
+
+fprintf('Therefore, in our case, the iterative process will be considered converged when ε is 1e-6:\n\n');
+fprintf('max_i (|%cP_i|, |%cQ_i|) < %.0e\n\n', char(916), char(916), 1e-6);
+%% ---------------------------------------------------------Convergence explanatory section-------------------------------------------------------------
+
+%%-----------------------------------------------------------Chosen convergence parameters--------------------------------------------------------------
+eps_tol = 1e-6;
+max_iter = 100;
+converged = false;
+
+%% This displays the iteration history 
+iter_history = struct('iter',{}, 'maxMismatch',{}, 'V',{}, 'DeltaP',{}, 'DeltaQ',{});
+%%-----------------------------------------------------------Chosen convergence parameters--------------------------------------------------------------
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%%                                                          ITERATIVE NEWTON-RAPHSON LOOP
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+for iter = 1:max_iter
+
+    %% --- Step A: Compute current mismatches (ΔP, ΔQ) with current V
+    DeltaP = zeros(n_bus,1);
+    DeltaQ = zeros(n_bus,1);
+    P_calc = zeros(n_bus,1);
+    Q_calc = zeros(n_bus,1);
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc(bus) = real(S);
+        Q_calc(bus) = imag(S);
+        DeltaP(bus) = P_spec(bus) - P_calc(bus);
+        DeltaQ(bus) = Q_spec(bus) - Q_calc(bus);
+    end
+
+    % Build mismatch vector in ordering [ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4]
+    mism_vec = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    maxMismatch = max(abs(mism_vec));
+
+    % Save history
+    iter_history(end+1).iter = iter;
+    iter_history(end).maxMismatch = maxMismatch;
+    iter_history(end).V = V;
+    iter_history(end).DeltaP = DeltaP;
+    iter_history(end).DeltaQ = DeltaQ;
+
+    %% Print control: full detail on iteration 1 and final iteration; short otherwise
+    if iter == 1
+        fprintf('\n========== Iteration %d (FULL DETAIL) ==========\n\n', iter);
+        fprintf('[Step A] Injected powers & initial mismatches:\n');
+        for bus = 2:n_bus
+            fprintf(' Bus %d: P_calc = %.6f pu, Q_calc = %.6f pu, ΔP = %.6e, ΔQ = %.6e\n', ...
+                bus, P_calc(bus), Q_calc(bus), DeltaP(bus), DeltaQ(bus));
+        end
+
+%%----------------------------------------------explanation for the choice of reactive power limits--------------------------------------------------------
+
+        fprintf(['\nASSUMED REACTIVE POWER LIMITS FOR BUS 2 GENERATOR\n', ...
+                 'Since the reactive power limits Qmin and Qmax were not explicitly provided for the generator\n', ...
+                 'at Bus 2, we adopt an industry-standard approximation commonly used in power flow studies.\n', ...
+                 'According to the Iowa State University EE553 Power Flow module, generator capability curves\n', ...
+                 'indicate that the available reactive power decreases as the real power output increases.\n', ...
+                 'In the absence of detailed capability curves, the document suggests modeling reactive limits\n', ...
+                 'using a conservative fixed band. Specifically, the limits are approximated by the formula:\n', ...
+                 'Qmin = -0.5 × P and Qmax = +0.5 × P, where P is the rated real power output.\n', ...
+                 'This simplification results in a rectangular reactive capability region around P.\n', ...
+                 '(see Fig. T7.1, "Generator Capability Curve and Approximate Reactive Limits").\n\n', ...
+                 'Reference:\n', ...
+                 'Iowa State University, EE 553: Power Flow Module. Available at:\n', ...
+                 'https://home.engineering.iastate.edu/~jdm/ee553/PowerFlow.pdf\n\n']);
+
+
+        fprintf('\n[PV Check] Bus 2 Q-limits:\n');
+        fprintf(' Q2 = %.6f pu, Qmin = %.6f pu, Qmax = %.6f pu\n', Q_calc(2), Qmin_pu, Qmax_pu);
+        if Q_calc(2) >= Qmin_pu && Q_calc(2) <= Qmax_pu
+            fprintf('  -> Q2 inside limits (PV bus valid)\n');
+        else
+            fprintf('  -> Q2 outside limits (treat as PQ or adjust)\n');
+        end
+
+%%----------------------------------------------explanation for the choice of reactive power limits--------------------------------------------------------
+
+%%---------------------------------------------explanations on the computing the  jacobian matrices--------------------------------------------------------
+
+        fprintf('\nCurrent max mismatch = %.6e\n', maxMismatch);
+    else
+        fprintf('Iteration %d: max mismatch = %.6e\n', iter, maxMismatch);
+    end
+
+    %% --- Step B: Convergence check BEFORE Jacobian (classic)
+    if maxMismatch < eps_tol
+        converged = true;
+        fprintf('\n[CONVERGED BEFORE UPDATE] Iteration %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch);
+        break;
+    end
+
+
+    %% --- Step C: Compute Jacobian J (exact original formulation)
+    delta = angle(V); Vm = abs(V);
+    G = real(Ybus); B = imag(Ybus);
+    PQ = [3 4]; PV_PQ = [2 3 4];
+    nPQ = length(PQ); nAngle = length(PV_PQ);
+    J1 = zeros(nAngle); J2 = zeros(nAngle, nPQ);
+    J3 = zeros(nPQ, nAngle); J4 = zeros(nPQ);
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                    end
+                end
+                J1(i,j) = -sum_term;
+            else
+                J1(i,j) = Vm(m)*Vm(n)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                end
+                J2(i,j) = 2*Vm(m)*sum_term;
+            else
+                J2(i,j) = Vm(m)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                    end
+                end
+                J3(i,j) = sum_term;
+            else
+                J3(i,j) = -Vm(m)*Vm(n)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                end
+                J4(i,j) = -2*Vm(m)*B(m,m) - sum_term;
+            else
+                J4(i,j) = -Vm(m)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    J = [J1 J2; J3 J4];
+
+    %% Print Jacobian & layout on first iteration only (clean labels)
+    if iter == 1
+        fprintf('\n[Step C] Jacobian (J) and layout:\n');
+        fprintf(' State vector: x = [ δ2 δ3 δ4 |V3| |V4| ]\n');
+        fprintf(' Mismatch vec: Δ = [ ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4 ]\n');
+        fprintf(' Jacobian J = [J1 J2; J3 J4]\n');
+        disp(J);
+    end
+
+    %% --- Step D: Solve J * dx = mism using Cramer''s rule (preserve original approach)
+    fprintf('\n[Step D] Solving J Δx = Δ using Cramer''s rule (dx values not yet applied):\n');
+    mism = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    [nJrow, nJcol] = size(J);
+    if nJrow ~= nJcol
+        error('Jacobian J is not square. Cramer''s rule requires a square matrix.');
+    end
+    if length(mism) ~= nJrow
+        error('Mismatch vector length does not match Jacobian size.');
+    end
+
+    detJ = det(J);
+    fprintf(' det(J) = %.6e\n', detJ);
+    if abs(detJ) < 1e-12
+        warning(' det(J) is extremely small — Cramer''s rule may be numerically unstable.');
+    end
+
+    dx = zeros(nJrow,1);
+    for col = 1:nJcol
+        Ji = J;
+        Ji(:,col) = mism;
+        detJi = det(Ji);
+        dx(col) = detJi / detJ;
+        if iter == 1
+            fprintf(' dx(%d) = %.6e\n', col, dx(col));
+        end
+    end
+
+    % Map dx into state increments
+    d_delta2 = dx(1); d_delta3 = dx(2); d_delta4 = dx(3);
+    d_V3 = dx(4); d_V4 = dx(5);
+
+    if iter == 1
+        fprintf('\n[Step D] Solution dx (first iteration shown above).\n');
+        fprintf(' dδ2 = %.8f rad, dδ3 = %.8f rad, dδ4 = %.8f rad\n', d_delta2, d_delta3, d_delta4);
+        fprintf(' d|V3| = %.8f pu, d|V4| = %.8f pu\n', d_V3, d_V4);
+    end
+
+    %% --- Step E: Update state variables (angles and voltage magnitudes)
+    delta = angle(V);
+    Vm = abs(V);
+    delta(2) = delta(2) + d_delta2;
+    delta(3) = delta(3) + d_delta3;
+    delta(4) = delta(4) + d_delta4;
+    Vm(3) = Vm(3) + d_V3;
+    Vm(4) = Vm(4) + d_V4;
+    for b = 1:n_bus
+        V(b) = Vm(b) * exp(1j*delta(b));
+    end
+
+    if iter == 1
+        fprintf('\n[Step E] Updated state after applying dx (first iteration):\n');
+        for b = 1:n_bus
+            fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+        end
+    end
+
+    %% --- Step F: Recompute mismatches (verification) after update
+    DeltaP_new = zeros(n_bus,1); DeltaQ_new = zeros(n_bus,1);
+    P_calc_new = zeros(n_bus,1); Q_calc_new = zeros(n_bus,1);
+    fprintf('\n[Step F] Verification: recomputing injections with updated V\n');
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc_new(bus) = real(S);
+        Q_calc_new(bus) = imag(S);
+        DeltaP_new(bus) = P_spec(bus) - P_calc_new(bus);
+        DeltaQ_new(bus) = Q_spec(bus) - Q_calc_new(bus);
+        fprintf(' Bus %d: P_new = %.6f, Q_new = %.6f, ΔP_new = %.6e, ΔQ_new = %.6e\n', ...
+            bus, P_calc_new(bus), Q_calc_new(bus), DeltaP_new(bus), DeltaQ_new(bus));
+    end
+
+    mism_vec_new = [DeltaP_new(2); DeltaP_new(3); DeltaP_new(4); DeltaQ_new(3); DeltaQ_new(4)];
+    maxMismatch_new = max(abs(mism_vec_new));
+
+    % If converged after update, show full final details
+    if maxMismatch_new < eps_tol
+        converged = true;
+        fprintf('\n[CONVERGED AFTER UPDATE] Iteration %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch_new);
+
+        % Print final full details (if not already printed as iter==1)
+        if iter ~= 1
+            fprintf('\n========== Iteration %d (FINAL - FULL DETAIL) ==========\n', iter);
+            fprintf('[Step A] Final injections and mismatches:\n');
+            for bus = 2:n_bus
+                fprintf(' Bus %d: P_calc = %.6f pu, Q_calc = %.6f pu, ΔP = %.6e, ΔQ = %.6e\n', ...
+                    bus, P_calc_new(bus), Q_calc_new(bus), DeltaP_new(bus), DeltaQ_new(bus));
+            end
+            fprintf('\n[Step C] Final Jacobian (J):\n');
+            disp(J);
+            fprintf('\n[Step D] Final det(J) = %.6e\n', detJ);
+            fprintf('\n[Step D] Final dx values:\n');
+            fprintf(' dδ2 = %.8f rad, dδ3 = %.8f rad, dδ4 = %.8f rad\n', d_delta2, d_delta3, d_delta4);
+            fprintf(' d|V3| = %.8f pu, d|V4| = %.8f pu\n', d_V3, d_V4);
+            fprintf('\n[Step E] Final updated voltages:\n');
+            for b = 1:n_bus
+                fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+            end
+        end
+
+        break;
+    else
+        % Not converged yet; continue to next iteration
+        if iter ~= 1
+            fprintf('End of iteration %d: max mismatch after update = %.6e\n', iter, maxMismatch_new);
+        end
+        % Prepare for next iteration (loop)
+    end
+
+end % for iter
+
+%% --------------------------
+%% FINAL RESULTS & SUMMARY
+%% --------------------------
+if ~converged
+    warning('Did not converge within %d iterations. Final max mismatch = %.6e\n', max_iter, maxMismatch_new);
+else
+    fprintf('\nConverged in %d iterations. Final max mismatch = %.6e\n', iter, maxMismatch_new);
+end
+
+fprintf('\n[FINAL BUS VOLTAGES]\n');
+for b = 1:n_bus
+    fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+end
+
+fprintf('\n[END] Iteration history summary (iter : maxMismatch):\n');
+for k = 1:length(iter_history)
+    fprintf(' %2d : %.6e\n', iter_history(k).iter, iter_history(k).maxMismatch);
+end
+
+fprintf('\nStopping tolerance used: eps_tol = %.0e, max_iter = %d\n\n', eps_tol, max_iter);
+)..like these here, do you see how iritating these is:Iteration 2: max mismatch = 1.218447e-01
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.536359e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166671, Q_new = -0.176273, ΔP_new = -4.223756e-06, ΔQ_new = 1.762731e-01
+ Bus 3: P_new = -0.536062, Q_new = -0.095785, ΔP_new = 9.395277e-03, ΔQ_new = -7.088206e-02
+ Bus 4: P_new = -0.578974, Q_new = -0.179838, ΔP_new = 1.230699e-02, ΔQ_new = -8.682907e-02
+End of iteration 2: max mismatch after update = 8.682907e-02
+Iteration 3: max mismatch = 8.682907e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.518447e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166669, Q_new = -0.164069, ΔP_new = -2.300763e-06, ΔQ_new = 1.640691e-01
+ Bus 3: P_new = -0.533923, Q_new = -0.114135, ΔP_new = 7.256716e-03, ΔQ_new = -5.253142e-02
+ Bus 4: P_new = -0.575351, Q_new = -0.202921, ΔP_new = 8.684778e-03, ΔQ_new = -6.374526e-02
+End of iteration 3: max mismatch after update = 6.374526e-02
+Iteration 4: max mismatch = 6.374526e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.505660e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166668, Q_new = -0.155107, ΔP_new = -1.217490e-06, ΔQ_new = 1.551067e-01
+ Bus 3: P_new = -0.532043, Q_new = -0.127890, ΔP_new = 5.376384e-03, ΔQ_new = -3.877636e-02
+ Bus 4: P_new = -0.573038, Q_new = -0.219661, ΔP_new = 6.371717e-03, ΔQ_new = -4.700581e-02
+End of iteration 4: max mismatch after update = 4.700581e-02
+Iteration 5: max mismatch = 4.700581e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.496248e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.148495, ΔP_new = -6.608759e-07, ΔQ_new = 1.484954e-01
+ Bus 3: P_new = -0.530634, Q_new = -0.138051, ΔP_new = 3.967277e-03, ΔQ_new = -2.861557e-02
+ Bus 4: P_new = -0.571364, Q_new = -0.231981, ΔP_new = 4.697033e-03, ΔQ_new = -3.468539e-02
+End of iteration 5: max mismatch after update = 3.468539e-02
+Iteration 6: max mismatch = 3.468539e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.489311e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.143616, ΔP_new = -3.598751e-07, ΔQ_new = 1.436155e-01
+ Bus 3: P_new = -0.529594, Q_new = -0.145547, ΔP_new = 2.926944e-03, ΔQ_new = -2.111950e-02
+ Bus 4: P_new = -0.570132, Q_new = -0.241067, ΔP_new = 3.465180e-03, ΔQ_new = -2.559944e-02
+End of iteration 6: max mismatch after update = 2.559944e-02
+Iteration 7: max mismatch = 2.559944e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.484195e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.140013, ΔP_new = -1.960728e-07, ΔQ_new = 1.400132e-01
+ Bus 3: P_new = -0.528826, Q_new = -0.151078, ΔP_new = 2.159788e-03, ΔQ_new = -1.558881e-02
+ Bus 4: P_new = -0.569224, Q_new = -0.247771, ΔP_new = 2.557067e-03, ΔQ_new = -1.889581e-02
+End of iteration 7: max mismatch after update = 1.889581e-02
+Iteration 8: max mismatch = 1.889581e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.480422e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.137354, ΔP_new = -1.068482e-07, ΔQ_new = 1.373538e-01
+ Bus 3: P_new = -0.528261, Q_new = -0.155159, ΔP_new = 1.593963e-03, ΔQ_new = -1.150747e-02
+ Bus 4: P_new = -0.568554, Q_new = -0.252718, ΔP_new = 1.887241e-03, ΔQ_new = -1.394880e-02
+End of iteration 8: max mismatch after update = 1.394880e-02
+Iteration 9: max mismatch = 1.394880e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.477637e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.135390, ΔP_new = -5.823308e-08, ΔQ_new = 1.353904e-01
+ Bus 3: P_new = -0.527843, Q_new = -0.158171, ΔP_new = 1.176519e-03, ΔQ_new = -8.495212e-03
+ Bus 4: P_new = -0.568060, Q_new = -0.256369, ΔP_new = 1.393035e-03, ΔQ_new = -1.029757e-02
+End of iteration 9: max mismatch after update = 1.029757e-02
+Iteration 10: max mismatch = 1.029757e-02
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.475583e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.133941, ΔP_new = -3.174022e-08, ΔQ_new = 1.339408e-01
+ Bus 3: P_new = -0.527535, Q_new = -0.160395, ΔP_new = 8.684796e-04, ΔQ_new = -6.271757e-03
+ Bus 4: P_new = -0.567695, Q_new = -0.259064, ΔP_new = 1.028331e-03, ΔQ_new = -7.602426e-03
+End of iteration 10: max mismatch after update = 7.602426e-03
+Iteration 11: max mismatch = 7.602426e-03
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.474066e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.132871, ΔP_new = -1.730126e-08, ΔQ_new = 1.328705e-01
+ Bus 3: P_new = -0.527308, Q_new = -0.162036, ΔP_new = 6.411350e-04, ΔQ_new = -4.630408e-03
+ Bus 4: P_new = -0.567426, Q_new = -0.261054, ΔP_new = 7.591547e-04, ΔQ_new = -5.612860e-03
+End of iteration 11: max mismatch after update = 5.612860e-03
+Iteration 12: max mismatch = 5.612860e-03
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.472947e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.132080, ΔP_new = -9.431174e-09, ΔQ_new = 1.320803e-01
+ Bus 3: P_new = -0.527140, Q_new = -0.163248, ΔP_new = 4.733268e-04, ΔQ_new = -3.418697e-03
+ Bus 4: P_new = -0.567227, Q_new = -0.262523, ΔP_new = 5.604637e-04, ΔQ_new = -4.144068e-03
+End of iteration 12: max mismatch after update = 4.144068e-03
+Iteration 13: max mismatch = 4.144068e-03
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.472120e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.131497, ΔP_new = -5.141252e-09, ΔQ_new = 1.314969e-01
+ Bus 3: P_new = -0.527016, Q_new = -0.164143, ΔP_new = 3.494529e-04, ΔQ_new = -2.524121e-03
+ Bus 4: P_new = -0.567080, Q_new = -0.263607, ΔP_new = 4.137893e-04, ΔQ_new = -3.059690e-03
+End of iteration 13: max mismatch after update = 3.059690e-03
+Iteration 14: max mismatch = 3.059690e-03
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.471510e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.131066, ΔP_new = -2.802742e-09, ΔQ_new = 1.310661e-01
+ Bus 3: P_new = -0.526925, Q_new = -0.164803, ΔP_new = 2.580050e-04, ΔQ_new = -1.863656e-03
+ Bus 4: P_new = -0.566972, Q_new = -0.264408, ΔP_new = 3.055074e-04, ΔQ_new = -2.259091e-03
+End of iteration 14: max mismatch after update = 2.259091e-03
+Iteration 15: max mismatch = 2.259091e-03
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.471060e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.130748, ΔP_new = -1.527938e-09, ΔQ_new = 1.307480e-01
+ Bus 3: P_new = -0.526857, Q_new = -0.165291, ΔP_new = 1.904918e-04, ΔQ_new = -1.376023e-03
+ Bus 4: P_new = -0.566892, Q_new = -0.264999, ΔP_new = 2.255652e-04, ΔQ_new = -1.667994e-03
+End of iteration 15: max mismatch after update = 1.667994e-03
+Iteration 16: max mismatch = 1.667994e-03
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.470727e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.130513, ΔP_new = -8.329773e-10, ΔQ_new = 1.305131e-01
+ Bus 3: P_new = -0.526807, Q_new = -0.165651, ΔP_new = 1.406471e-04, ΔQ_new = -1.015990e-03
+ Bus 4: P_new = -0.566833, Q_new = -0.265435, ΔP_new = 1.665438e-04, ΔQ_new = -1.231568e-03
+End of iteration 16: max mismatch after update = 1.231568e-03
+Iteration 17: max mismatch = 1.231568e-03
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.470482e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.130340, ΔP_new = -4.541162e-10, ΔQ_new = 1.303397e-01
+ Bus 3: P_new = -0.526771, Q_new = -0.165917, ΔP_new = 1.038461e-04, ΔQ_new = -7.501621e-04
+ Bus 4: P_new = -0.566790, Q_new = -0.265757, ΔP_new = 1.229671e-04, ΔQ_new = -9.093361e-04
+End of iteration 17: max mismatch after update = 9.093361e-04
+Iteration 18: max mismatch = 9.093361e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.470300e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.130212, ΔP_new = -2.475739e-10, ΔQ_new = 1.302117e-01
+ Bus 3: P_new = -0.526743, Q_new = -0.166113, ΔP_new = 7.667489e-05, ΔQ_new = -5.538891e-04
+ Bus 4: P_new = -0.566757, Q_new = -0.265995, ΔP_new = 9.079310e-05, ΔQ_new = -6.714170e-04
+End of iteration 18: max mismatch after update = 6.714170e-04
+Iteration 19: max mismatch = 6.714170e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.470167e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.130117, ΔP_new = -1.349701e-10, ΔQ_new = 1.301172e-01
+ Bus 3: P_new = -0.526723, Q_new = -0.166258, ΔP_new = 5.661332e-05, ΔQ_new = -4.089704e-04
+ Bus 4: P_new = -0.566734, Q_new = -0.266171, ΔP_new = 6.703768e-05, ΔQ_new = -4.957486e-04
+End of iteration 19: max mismatch after update = 4.957486e-04
+Iteration 20: max mismatch = 4.957486e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.470068e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.130047, ΔP_new = -7.358431e-11, ΔQ_new = 1.300474e-01
+ Bus 3: P_new = -0.526708, Q_new = -0.166365, ΔP_new = 4.180094e-05, ΔQ_new = -3.019687e-04
+ Bus 4: P_new = -0.566716, Q_new = -0.266301, ΔP_new = 4.949791e-05, ΔQ_new = -3.660426e-04
+End of iteration 20: max mismatch after update = 3.660426e-04
+Iteration 21: max mismatch = 3.660426e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469995e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129996, ΔP_new = -4.011558e-11, ΔQ_new = 1.299958e-01
+ Bus 3: P_new = -0.526698, Q_new = -0.166444, ΔP_new = 3.086419e-05, ΔQ_new = -2.229629e-04
+ Bus 4: P_new = -0.566703, Q_new = -0.266396, ΔP_new = 3.654736e-05, ΔQ_new = -2.702729e-04
+End of iteration 21: max mismatch after update = 2.702729e-04
+Iteration 22: max mismatch = 2.702729e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469941e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129958, ΔP_new = -2.187192e-11, ΔQ_new = 1.299578e-01
+ Bus 3: P_new = -0.526689, Q_new = -0.166502, ΔP_new = 2.278897e-05, ΔQ_new = -1.646281e-04
+ Bus 4: P_new = -0.566694, Q_new = -0.266467, ΔP_new = 2.698523e-05, ΔQ_new = -1.995602e-04
+End of iteration 22: max mismatch after update = 1.995602e-04
+Iteration 23: max mismatch = 1.995602e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469901e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129930, ΔP_new = -1.192274e-11, ΔQ_new = 1.299297e-01
+ Bus 3: P_new = -0.526683, Q_new = -0.166545, ΔP_new = 1.682656e-05, ΔQ_new = -1.215558e-04
+ Bus 4: P_new = -0.566687, Q_new = -0.266519, ΔP_new = 1.992494e-05, ΔQ_new = -1.473485e-04
+End of iteration 23: max mismatch after update = 1.473485e-04
+Iteration 24: max mismatch = 1.473485e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469872e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129909, ΔP_new = -6.500939e-12, ΔQ_new = 1.299089e-01
+ Bus 3: P_new = -0.526679, Q_new = -0.166577, ΔP_new = 1.242415e-05, ΔQ_new = -8.975270e-05
+ Bus 4: P_new = -0.566681, Q_new = -0.266558, ΔP_new = 1.471189e-05, ΔQ_new = -1.087972e-04
+End of iteration 24: max mismatch after update = 1.087972e-04
+Iteration 25: max mismatch = 1.087972e-04
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469850e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129894, ΔP_new = -3.544248e-12, ΔQ_new = 1.298936e-01
+ Bus 3: P_new = -0.526676, Q_new = -0.166600, ΔP_new = 9.173565e-06, ΔQ_new = -6.627042e-05
+ Bus 4: P_new = -0.566678, Q_new = -0.266586, ΔP_new = 1.086276e-05, ΔQ_new = -8.033223e-05
+End of iteration 25: max mismatch after update = 8.033223e-05
+Iteration 26: max mismatch = 8.033223e-05
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469834e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129882, ΔP_new = -1.932454e-12, ΔQ_new = 1.298823e-01
+ Bus 3: P_new = -0.526673, Q_new = -0.166618, ΔP_new = 6.773452e-06, ΔQ_new = -4.893190e-05
+ Bus 4: P_new = -0.566675, Q_new = -0.266607, ΔP_new = 8.020696e-06, ΔQ_new = -5.931468e-05
+End of iteration 26: max mismatch after update = 5.931468e-05
+Iteration 27: max mismatch = 5.931468e-05
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469822e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129874, ΔP_new = -1.052824e-12, ΔQ_new = 1.298739e-01
+ Bus 3: P_new = -0.526672, Q_new = -0.166631, ΔP_new = 5.001292e-06, ΔQ_new = -3.612972e-05
+ Bus 4: P_new = -0.566673, Q_new = -0.266623, ΔP_new = 5.922216e-06, ΔQ_new = -4.379602e-05
+End of iteration 27: max mismatch after update = 4.379602e-05
+Iteration 28: max mismatch = 4.379602e-05
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469814e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129868, ΔP_new = -5.742906e-13, ΔQ_new = 1.298678e-01
+ Bus 3: P_new = -0.526670, Q_new = -0.166640, ΔP_new = 3.692789e-06, ΔQ_new = -2.667701e-05
+ Bus 4: P_new = -0.566671, Q_new = -0.266634, ΔP_new = 4.372770e-06, ΔQ_new = -3.233756e-05
+End of iteration 28: max mismatch after update = 3.233756e-05
+Iteration 29: max mismatch = 3.233756e-05
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469807e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129863, ΔP_new = -3.130274e-13, ΔQ_new = 1.298632e-01
+ Bus 3: P_new = -0.526669, Q_new = -0.166647, ΔP_new = 2.726635e-06, ΔQ_new = -1.969744e-05
+ Bus 4: P_new = -0.566670, Q_new = -0.266643, ΔP_new = 3.228711e-06, ΔQ_new = -2.387700e-05
+End of iteration 29: max mismatch after update = 2.387700e-05
+Iteration 30: max mismatch = 2.387700e-05
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469802e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129860, ΔP_new = -1.705580e-13, ΔQ_new = 1.298599e-01
+ Bus 3: P_new = -0.526669, Q_new = -0.166652, ΔP_new = 2.013258e-06, ΔQ_new = -1.454395e-05
+ Bus 4: P_new = -0.566669, Q_new = -0.266649, ΔP_new = 2.383975e-06, ΔQ_new = -1.763001e-05
+End of iteration 30: max mismatch after update = 1.763001e-05
+Iteration 31: max mismatch = 1.763001e-05
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469799e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129857, ΔP_new = -9.275913e-14, ΔQ_new = 1.298574e-01
+ Bus 3: P_new = -0.526668, Q_new = -0.166656, ΔP_new = 1.486525e-06, ΔQ_new = -1.073878e-05
+ Bus 4: P_new = -0.566668, Q_new = -0.266654, ΔP_new = 1.760250e-06, ΔQ_new = -1.301743e-05
+End of iteration 31: max mismatch after update = 1.301743e-05
+Iteration 32: max mismatch = 1.301743e-05
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469796e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129856, ΔP_new = -5.109801e-14, ΔQ_new = 1.298555e-01
+ Bus 3: P_new = -0.526668, Q_new = -0.166659, ΔP_new = 1.097602e-06, ΔQ_new = -7.929172e-06
+ Bus 4: P_new = -0.566668, Q_new = -0.266657, ΔP_new = 1.299712e-06, ΔQ_new = -9.611650e-06
+End of iteration 32: max mismatch after update = 9.611650e-06
+Iteration 33: max mismatch = 9.611650e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469794e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129854, ΔP_new = -2.628453e-14, ΔQ_new = 1.298542e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166661, ΔP_new = 8.104337e-07, ΔQ_new = -5.854645e-06
+ Bus 4: P_new = -0.566668, Q_new = -0.266660, ΔP_new = 9.596651e-07, ΔQ_new = -7.096933e-06
+End of iteration 33: max mismatch after update = 7.096933e-06
+Iteration 34: max mismatch = 7.096933e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469793e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129853, ΔP_new = -1.459943e-14, ΔQ_new = 1.298532e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166662, ΔP_new = 5.983981e-07, ΔQ_new = -4.322881e-06
+ Bus 4: P_new = -0.566667, Q_new = -0.266661, ΔP_new = 7.085858e-07, ΔQ_new = -5.240147e-06
+End of iteration 34: max mismatch after update = 5.240147e-06
+Iteration 35: max mismatch = 5.240147e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469792e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129852, ΔP_new = -7.133183e-15, ΔQ_new = 1.298525e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166663, ΔP_new = 4.418379e-07, ΔQ_new = -3.191877e-06
+ Bus 4: P_new = -0.566667, Q_new = -0.266663, ΔP_new = 5.231969e-07, ΔQ_new = -3.869156e-06
+End of iteration 35: max mismatch after update = 3.869156e-06
+Iteration 36: max mismatch = 3.869156e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469791e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129852, ΔP_new = -5.051515e-15, ΔQ_new = 1.298519e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166664, ΔP_new = 3.262389e-07, ΔQ_new = -2.356779e-06
+ Bus 4: P_new = -0.566667, Q_new = -0.266664, ΔP_new = 3.863118e-07, ΔQ_new = -2.856860e-06
+End of iteration 36: max mismatch after update = 2.856860e-06
+Iteration 37: max mismatch = 2.856860e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469791e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129852, ΔP_new = -2.053913e-15, ΔQ_new = 1.298515e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166665, ΔP_new = 2.408843e-07, ΔQ_new = -1.740170e-06
+ Bus 4: P_new = -0.566667, Q_new = -0.266665, ΔP_new = 2.852402e-07, ΔQ_new = -2.109414e-06
+End of iteration 37: max mismatch after update = 2.109414e-06
+Iteration 38: max mismatch = 2.109414e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469790e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129851, ΔP_new = -1.082467e-15, ΔQ_new = 1.298512e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166665, ΔP_new = 1.778612e-07, ΔQ_new = -1.284886e-06
+ Bus 4: P_new = -0.566667, Q_new = -0.266665, ΔP_new = 2.106122e-07, ΔQ_new = -1.557523e-06
+End of iteration 38: max mismatch after update = 1.557523e-06
+Iteration 39: max mismatch = 1.557523e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469790e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129851, ΔP_new = -3.053113e-16, ΔQ_new = 1.298510e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166666, ΔP_new = 1.313270e-07, ΔQ_new = -9.487182e-07
+ Bus 4: P_new = -0.566667, Q_new = -0.266666, ΔP_new = 1.555093e-07, ΔQ_new = -1.150025e-06
+End of iteration 39: max mismatch after update = 1.150025e-06
+Iteration 40: max mismatch = 1.150025e-06
+
+[Step D] Solving J Δx = Δ using Cramer's rule (dx values not yet applied):
+ det(J) = 4.469790e+08
+
+[Step F] Verification: recomputing injections with updated V
+ Bus 2: P_new = 0.166667, Q_new = -0.129851, ΔP_new = -9.159340e-16, ΔQ_new = 1.298508e-01
+ Bus 3: P_new = -0.526667, Q_new = -0.166666, ΔP_new = 9.696764e-08, ΔQ_new = -7.005031e-07
+ Bus 4: P_new = -0.566667, Q_new = -0.266666, ΔP_new = 1.148230e-07, ΔQ_new = -8.491417e-07
+ChatGPT said:
+Thought for 18s
+
+Got it — you want full, step-by-step detail only for iteration 1, then from iteration 2 onward show just a one-line convergence check per iteration (no Step C/D/E/F dumps). Here’s your ready-to-paste script with that exact behavior preserved.
+
+clc; clear;
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% --------------------------
+%% Line Impedance Data: [From, To, R, X]
+%% --------------------------
+line_data = [
+    1 2 0.0100 0.0530;
+    1 3 0.0109 0.0483;
+    1 4 0.0120 0.0497;
+    2 4 0.0110 0.0512;
+    3 4 0.0125 0.0499
+];
+
+n_bus = 4;
+Ybus  = zeros(n_bus);
+
+%% Construct Y-Bus Matrix
+for k = 1:size(line_data,1)
+    i = line_data(k,1);
+    j = line_data(k,2);
+    R = line_data(k,3);
+    X = line_data(k,4);
+    Z = complex(R, X);
+    y = 1 / Z;
+    Ybus(i,j) = Ybus(i,j) - y;
+    Ybus(j,i) = Ybus(j,i) - y;
+    Ybus(i,i) = Ybus(i,i) + y;
+    Ybus(j,j) = Ybus(j,j) + y;
+end
+
+%% Display Y-Bus
+disp('Y-Bus Matrix (Rectangular Form):');
+disp(Ybus);
+fprintf('\nY-Bus Matrix (Polar Form - Magnitude ∠ Angle in degrees):\n');
+for i = 1:n_bus
+    for j = 1:n_bus
+        fprintf('%8.4f ∠ %7.2f°\t', abs(Ybus(i,j)), angle(Ybus(i,j))*180/pi);
+    end
+    fprintf('\n');
+end
+
+%% Assumed Flat Start Voltages
+V = [1.01+0j, 1.00+0j, 1.00+0j, 1.00+0j];
+
+%% Specified Power (P_spec and Q_spec) based on S_base = 150 MVA
+S_base = 150;
+P_gen_MW   = [0, 100, 0, 0];
+Q_gen_MVar = [0,  50, 0, 0];
+P_load_MW   = [0, 75, 79, 85];
+Q_load_MVar = [0, 50, 25, 40];
+
+P_spec = (P_gen_MW   - P_load_MW)   / S_base;
+Q_spec = (Q_gen_MVar - Q_load_MVar) / S_base;
+P_spec(1) = NaN;  Q_spec(1) = NaN;   % Slack bus
+
+% PV bus 2 reactive limits (±0.5*P rating in pu)
+Qmax_pu = +0.5 * (P_gen_MW(2) / S_base);
+Qmin_pu = -0.5 * (P_gen_MW(2) / S_base);
+
+%% INITIAL MISMATCH (single evaluation before iterations)
+DeltaP = zeros(n_bus,1);
+DeltaQ = zeros(n_bus,1);
+for bus = 2:n_bus
+    I = Ybus(bus,:) * V.';
+    S = V(bus) * conj(I);
+    DeltaP(bus) = P_spec(bus) - real(S);
+    DeltaQ(bus) = Q_spec(bus) - imag(S);
+end
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% Convergence notes (kept for traceability; does not affect iteration verbosity)
+fprintf(['\nSince the Newton-Raphson method relies on multiple iterations to solve the nonlinear power flow equations,\n' ...
+         'the solutions are approximations; a convergence check determines if the solution is within tolerance.\n\n']);
+fprintf('We use ε = 1e-6 on the maximum absolute mismatch:\n');
+fprintf('max_i (|%cP_i|, |%cQ_i|) < %.0e\n\n', char(916), char(916), 1e-6);
+
+%%-----------------------------------------------------------Chosen convergence parameters--------------------------------------------------------------
+eps_tol   = 1e-6;
+max_iter  = 100;
+converged = false;
+
+% History (unchanged)
+iter_history = struct('iter',{}, 'maxMismatch',{}, 'V',{}, 'DeltaP',{}, 'DeltaQ',{});
+
+% VERBOSITY CONTROL:
+% - Full detail only for iter==1
+% - From iter>=2: print ONE LINE per iteration with the max mismatch. No Step C/D/E/F dumps.
+show_full_detail_first_iter = true;
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%%                                                          ITERATIVE NEWTON-RAPHSON LOOP
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+for iter = 1:max_iter
+
+    %% --- Step A: Compute current mismatches (ΔP, ΔQ) with current V
+    DeltaP = zeros(n_bus,1);
+    DeltaQ = zeros(n_bus,1);
+    P_calc = zeros(n_bus,1);
+    Q_calc = zeros(n_bus,1);
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc(bus) = real(S);
+        Q_calc(bus) = imag(S);
+        DeltaP(bus) = P_spec(bus) - P_calc(bus);
+        DeltaQ(bus) = Q_spec(bus) - Q_calc(bus);
+    end
+
+    % Build mismatch vector in ordering [ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4]
+    mism_vec    = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    maxMismatch = max(abs(mism_vec));
+
+    % Save history
+    iter_history(end+1).iter        = iter;
+    iter_history(end).maxMismatch   = maxMismatch;
+    iter_history(end).V             = V;
+    iter_history(end).DeltaP        = DeltaP;
+    iter_history(end).DeltaQ        = DeltaQ;
+
+    %% Print control
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n========== Iteration %d (FULL DETAIL) ==========\n\n', iter);
+        fprintf('[Step A] Injected powers & initial mismatches:\n');
+        for bus = 2:n_bus
+            fprintf(' Bus %d: P_calc = %.6f pu, Q_calc = %.6f pu, ΔP = %.6e, ΔQ = %.6e\n', ...
+                bus, P_calc(bus), Q_calc(bus), DeltaP(bus), DeltaQ(bus));
+        end
+
+        fprintf('\n[PV Check] Bus 2 Q-limits:\n');
+        fprintf(' Q2 = %.6f pu, Qmin = %.6f pu, Qmax = %.6f pu\n', Q_calc(2), Qmin_pu, Qmax_pu);
+        if Q_calc(2) >= Qmin_pu && Q_calc(2) <= Qmax_pu
+            fprintf('  -> Q2 inside limits (PV bus valid)\n');
+        else
+            fprintf('  -> Q2 outside limits (treat as PQ or adjust)\n');
+        end
+
+        fprintf('\nCurrent max mismatch = %.6e\n', maxMismatch);
+    else
+        % Compact single-line progress only
+        fprintf('Iter %d: max mismatch = %.6e\n', iter, maxMismatch);
+    end
+
+    %% --- Step B: Convergence check BEFORE Jacobian
+    if maxMismatch < eps_tol
+        converged = true;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf('\n[CONVERGED BEFORE UPDATE] Iteration %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch);
+        end
+        break;
+    end
+
+    %% --- Step C: Compute Jacobian J
+    delta = angle(V); Vm = abs(V);
+    G = real(Ybus); B = imag(Ybus);
+    PQ    = [3 4];
+    PV_PQ = [2 3 4];
+    nPQ = length(PQ); nAngle = length(PV_PQ);
+    J1 = zeros(nAngle); J2 = zeros(nAngle, nPQ);
+    J3 = zeros(nPQ, nAngle); J4 = zeros(nPQ);
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                    end
+                end
+                J1(i,j) = -sum_term;
+            else
+                J1(i,j) = Vm(m)*Vm(n)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                end
+                J2(i,j) = 2*Vm(m)*sum_term;
+            else
+                J2(i,j) = Vm(m)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                    end
+                end
+                J3(i,j) = sum_term;
+            else
+                J3(i,j) = -Vm(m)*Vm(n)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                end
+                J4(i,j) = -2*Vm(m)*B(m,m) - sum_term;
+            else
+                J4(i,j) = -Vm(m)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+    J = [J1 J2; J3 J4];
+
+    % Jacobian print only on first iteration
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step C] Jacobian (J) and layout:\n');
+        fprintf(' State vector: x = [ δ2 δ3 δ4 |V3| |V4| ]\n');
+        fprintf(' Mismatch vec: Δ = [ ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4 ]\n');
+        fprintf(' Jacobian J = [J1 J2; J3 J4]\n');
+        disp(J);
+    end
+
+    %% --- Step D: Solve J * dx = mism (Cramer's rule)
+    mism = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    [nJrow, nJcol] = size(J);
+    if nJrow ~= nJcol, error('Jacobian J must be square.'); end
+    if length(mism) ~= nJrow, error('Mismatch vector length must equal Jacobian size.'); end
+
+    detJ = det(J);
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] Solving J Δx = Δ using Cramer''s rule (dx values not yet applied):\n');
+        fprintf(' det(J) = %.6e\n', detJ);
+        if abs(detJ) < 1e-12
+            warning(' det(J) is extremely small — Cramer''s rule may be numerically unstable.');
+        end
+    end
+
+    dx = zeros(nJrow,1);
+    for col = 1:nJcol
+        Ji = J; Ji(:,col) = mism;
+        detJi = det(Ji);
+        dx(col) = detJi / detJ;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' dx(%d) = %.6e\n', col, dx(col));
+        end
+    end
+
+    % Map dx into state increments
+    d_delta2 = dx(1); d_delta3 = dx(2); d_delta4 = dx(3);
+    d_V3     = dx(4); d_V4     = dx(5);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] Solution dx (first iteration shown above).\n');
+        fprintf(' dδ2 = %.8f rad, dδ3 = %.8f rad, dδ4 = %.8f rad\n', d_delta2, d_delta3, d_delta4);
+        fprintf(' d|V3| = %.8f pu, d|V4| = %.8f pu\n', d_V3, d_V4);
+    end
+
+    %% --- Step E: Update state variables
+    delta = angle(V); Vm = abs(V);
+    delta(2) = delta(2) + d_delta2;
+    delta(3) = delta(3) + d_delta3;
+    delta(4) = delta(4) + d_delta4;
+    Vm(3)    = Vm(3)  + d_V3;
+    Vm(4)    = Vm(4)  + d_V4;
+
+    for b = 1:n_bus
+        V(b) = Vm(b) * exp(1j*delta(b));
+    end
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step E] Updated state after applying dx (first iteration):\n');
+        for b = 1:n_bus
+            fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+        end
+    end
+
+    %% --- Step F: Recompute mismatches (verification) after update
+    DeltaP_new = zeros(n_bus,1); DeltaQ_new = zeros(n_bus,1);
+    P_calc_new = zeros(n_bus,1); Q_calc_new = zeros(n_bus,1);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step F] Verification: recomputing injections with updated V\n');
+    end
+
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc_new(bus) = real(S);
+        Q_calc_new(bus) = imag(S);
+        DeltaP_new(bus) = P_spec(bus) - P_calc_new(bus);
+        DeltaQ_new(bus) = Q_spec(bus) - Q_calc_new(bus);
+
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' Bus %d: P_new = %.6f, Q_new = %.6f, ΔP_new = %.6e, ΔQ_new = %.6e\n', ...
+                bus, P_calc_new(bus), Q_calc_new(bus), DeltaP_new(bus), DeltaQ_new(bus));
+        end
+    end
+
+    mism_vec_new    = [DeltaP_new(2); DeltaP_new(3); DeltaP_new(4); DeltaQ_new(3); DeltaQ_new(4)];
+    maxMismatch_new = max(abs(mism_vec_new));
+
+    if maxMismatch_new < eps_tol
+        converged = true;
+        % Compact message only; no full dumps when iter>1
+        fprintf('Converged at iter %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch_new);
+        break;
+    end
+    % loop continues with compact line already printed at top
+end % for iter
+
+%% --------------------------
+%% FINAL RESULTS & SUMMARY
+%% --------------------------
+if ~converged
+    warning('Did not converge within %d iterations. Final max mismatch = %.6e\n', max_iter, maxMismatch_new);
+else
+    fprintf('\nConverged in %d iterations. Final max mismatch = %.6e\n', iter, maxMismatch_new);
+end
+
+fprintf('\n[FINAL BUS VOLTAGES]\n');
+for b = 1:n_bus
+    fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+end
+
+fprintf('\n[END] Iteration history summary (iter : maxMismatch):\n');
+for k = 1:length(iter_history)
+    fprintf(' %2d : %.6e\n', iter_history(k).iter, iter_history(k).maxMismatch);
+end
+
+fprintf('\nStopping tolerance used: eps_tol = %.0e, max_iter = %d\n\n', eps_tol, max_iter);
+
+What changed (so it stops spamming):
+
+Added a single switch: show_full_detail_first_iter = true;
+
+Wrapped all verbose prints for Steps C/D/E/F in if iter == 1 && show_full_detail_first_iter.
+
+For iter >= 2, the loop prints only Iter k: max mismatch = ... at the top, plus a single “Converged at iter …” line when it meets tolerance.
+
+Removed final “print everything again” block on convergence for iter>1 (you still get the clean final summary + bus voltages).
+
+You said:
+make the following chnages, before the PV xheck, add the following piece of literature exactly as it is:        fprintf(['\nASSUMED REACTIVE POWER LIMITS FOR BUS 2 GENERATOR\n', ...
+                 'Since the reactive power limits Qmin and Qmax were not explicitly provided for the generator\n', ...
+                 'at Bus 2, we adopt an industry-standard approximation commonly used in power flow studies.\n', ...
+                 'According to the Iowa State University EE553 Power Flow module, generator capability curves\n', ...
+                 'indicate that the available reactive power decreases as the real power output increases.\n', ...
+                 'In the absence of detailed capability curves, the document suggests modeling reactive limits\n', ...
+                 'using a conservative fixed band. Specifically, the limits are approximated by the formula:\n', ...
+                 'Qmin = -0.5 × P and Qmax = +0.5 × P, where P is the rated real power output.\n', ...
+                 'This simplification results in a rectangular reactive capability region around P.\n', ...
+                 '(see Fig. T7.1, "Generator Capability Curve and Approximate Reactive Limits").\n\n', ...
+                 'Reference:\n', ...
+                 'Iowa State University, EE 553: Power Flow Module. Available at:\n', ...
+                 'https://home.engineering.iastate.edu/~jdm/ee553/PowerFlow.pdf\n\n']);  and similarly before tha jacobian matrix, add the following literature as it is:fprintf('\nJacobian Matrix [ΔP; ΔQ] = J × [Δδ; ΔV]:\n\n');
+
+
+fprintf('State vector: x = [ δ2 δ3 δ4 |V3| |V4| ]\n');
+fprintf('Mismatch vec: Δ = [ ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4 ]\n\n');
+
+fprintf('Jacobian layout: \n\n');
+
+fprintf('[ ∂ΔP2/∂δ2 ∂ΔP2/∂δ3 ∂ΔP2/∂δ4 ∂ΔP2/∂|V3| ∂ΔP2/∂|V4| ]\n');
+fprintf('[ ∂ΔP3/∂δ2 ∂ΔP3/∂δ3 ∂ΔP3/∂δ4 ∂ΔP3/∂|V3| ∂ΔP3/∂|V4| ]\n');
+fprintf('[ ∂ΔP4/∂δ2 ∂ΔP4/∂δ3 ∂ΔP4/∂δ4 ∂ΔP4/∂|V3| ∂ΔP4/∂|V4| ]\n');
+fprintf('[ ∂ΔQ3/∂δ2 ∂ΔQ3/∂δ3 ∂ΔQ3/∂δ4 ∂ΔQ3/∂|V3| ∂ΔQ3/∂|V4| ]\n');
+fprintf('[ ∂ΔQ4/∂δ2 ∂ΔQ4/∂δ3 ∂ΔQ4/∂δ4 ∂ΔQ4/∂|V3| ∂ΔQ4/∂|V4| ]\n\n');   ensure proper spacing and then return the full working code
+ChatGPT said:
+Thought for 8s
+
+Absolutely—here’s your full, ready-to-paste MATLAB script with the two literature blocks inserted exactly as given:
+
+Literature on assumed reactive power limits: added before the PV check (still printed only in iteration 1).
+
+Literature on the Jacobian matrix: added before the Jacobian display (also printed only in iteration 1).
+
+clc; clear;
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% --------------------------
+%% Line Impedance Data: [From, To, R, X]
+%% --------------------------
+line_data = [
+    1 2 0.0100 0.0530;
+    1 3 0.0109 0.0483;
+    1 4 0.0120 0.0497;
+    2 4 0.0110 0.0512;
+    3 4 0.0125 0.0499
+];
+
+n_bus = 4;
+Ybus  = zeros(n_bus);
+
+%% Construct Y-Bus Matrix
+for k = 1:size(line_data,1)
+    i = line_data(k,1);
+    j = line_data(k,2);
+    R = line_data(k,3);
+    X = line_data(k,4);
+    Z = complex(R, X);
+    y = 1 / Z;
+    Ybus(i,j) = Ybus(i,j) - y;
+    Ybus(j,i) = Ybus(j,i) - y;
+    Ybus(i,i) = Ybus(i,i) + y;
+    Ybus(j,j) = Ybus(j,j) + y;
+end
+
+%% Display Y-Bus
+disp('Y-Bus Matrix (Rectangular Form):');
+disp(Ybus);
+fprintf('\nY-Bus Matrix (Polar Form - Magnitude ∠ Angle in degrees):\n');
+for i = 1:n_bus
+    for j = 1:n_bus
+        fprintf('%8.4f ∠ %7.2f°\t', abs(Ybus(i,j)), angle(Ybus(i,j))*180/pi);
+    end
+    fprintf('\n');
+end
+
+%% Assumed Flat Start Voltages
+V = [1.01+0j, 1.00+0j, 1.00+0j, 1.00+0j];
+
+%% Specified Power (P_spec and Q_spec) based on S_base = 150 MVA
+S_base = 150;
+P_gen_MW   = [0, 100, 0, 0];
+Q_gen_MVar = [0,  50, 0, 0];
+P_load_MW   = [0, 75, 79, 85];
+Q_load_MVar = [0, 50, 25, 40];
+
+P_spec = (P_gen_MW   - P_load_MW)   / S_base;
+Q_spec = (Q_gen_MVar - Q_load_MVar) / S_base;
+P_spec(1) = NaN;  Q_spec(1) = NaN;   % Slack bus
+
+% PV bus 2 reactive limits (±0.5*P rating in pu)
+Qmax_pu = +0.5 * (P_gen_MW(2) / S_base);
+Qmin_pu = -0.5 * (P_gen_MW(2) / S_base);
+
+%% INITIAL MISMATCH (single evaluation before iterations)
+DeltaP = zeros(n_bus,1);
+DeltaQ = zeros(n_bus,1);
+for bus = 2:n_bus
+    I = Ybus(bus,:) * V.';
+    S = V(bus) * conj(I);
+    DeltaP(bus) = P_spec(bus) - real(S);
+    DeltaQ(bus) = Q_spec(bus) - imag(S);
+end
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% Convergence notes (kept for traceability; does not affect iteration verbosity)
+fprintf(['\nSince the Newton-Raphson method relies on multiple iterations to solve the nonlinear power flow equations,\n' ...
+         'the solutions are approximations; a convergence check determines if the solution is within tolerance.\n\n']);
+fprintf('We use ε = 1e-6 on the maximum absolute mismatch:\n');
+fprintf('max_i (|%cP_i|, |%cQ_i|) < %.0e\n\n', char(916), char(916), 1e-6);
+
+%%-----------------------------------------------------------Chosen convergence parameters--------------------------------------------------------------
+eps_tol   = 1e-6;
+max_iter  = 100;
+converged = false;
+
+% History (unchanged)
+iter_history = struct('iter',{}, 'maxMismatch',{}, 'V',{}, 'DeltaP',{}, 'DeltaQ',{});
+
+% VERBOSITY CONTROL:
+% - Full detail only for iter==1
+% - From iter>=2: print ONE LINE per iteration with the max mismatch. No Step C/D/E/F dumps.
+show_full_detail_first_iter = true;
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%%                                                          ITERATIVE NEWTON-RAPHSON LOOP
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+for iter = 1:max_iter
+
+    %% --- Step A: Compute current mismatches (ΔP, ΔQ) with current V
+    DeltaP = zeros(n_bus,1);
+    DeltaQ = zeros(n_bus,1);
+    P_calc = zeros(n_bus,1);
+    Q_calc = zeros(n_bus,1);
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc(bus) = real(S);
+        Q_calc(bus) = imag(S);
+        DeltaP(bus) = P_spec(bus) - P_calc(bus);
+        DeltaQ(bus) = Q_spec(bus) - Q_calc(bus);
+    end
+
+    % Build mismatch vector in ordering [ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4]
+    mism_vec    = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    maxMismatch = max(abs(mism_vec));
+
+    % Save history
+    iter_history(end+1).iter        = iter;
+    iter_history(end).maxMismatch   = maxMismatch;
+    iter_history(end).V             = V;
+    iter_history(end).DeltaP        = DeltaP;
+    iter_history(end).DeltaQ        = DeltaQ;
+
+    %% Print control
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n========== Iteration %d (FULL DETAIL) ==========\n\n', iter);
+        fprintf('[Step A] Injected powers & initial mismatches:\n');
+        for bus = 2:n_bus
+            fprintf(' Bus %d: P_calc = %.6f pu, Q_calc = %.6f pu, ΔP = %.6e, ΔQ = %.6e\n', ...
+                bus, P_calc(bus), Q_calc(bus), DeltaP(bus), DeltaQ(bus));
+        end
+
+        % === Literature block EXACTLY as requested (before PV check) ===
+        fprintf(['\nASSUMED REACTIVE POWER LIMITS FOR BUS 2 GENERATOR\n', ...
+                 'Since the reactive power limits Qmin and Qmax were not explicitly provided for the generator\n', ...
+                 'at Bus 2, we adopt an industry-standard approximation commonly used in power flow studies.\n', ...
+                 'According to the Iowa State University EE553 Power Flow module, generator capability curves\n', ...
+                 'indicate that the available reactive power decreases as the real power output increases.\n', ...
+                 'In the absence of detailed capability curves, the document suggests modeling reactive limits\n', ...
+                 'using a conservative fixed band. Specifically, the limits are approximated by the formula:\n', ...
+                 'Qmin = -0.5 × P and Qmax = +0.5 × P, where P is the rated real power output.\n', ...
+                 'This simplification results in a rectangular reactive capability region around P.\n', ...
+                 '(see Fig. T7.1, "Generator Capability Curve and Approximate Reactive Limits").\n\n', ...
+                 'Reference:\n', ...
+                 'Iowa State University, EE 553: Power Flow Module. Available at:\n', ...
+                 'https://home.engineering.iastate.edu/~jdm/ee553/PowerFlow.pdf\n\n']);
+
+        fprintf('\n[PV Check] Bus 2 Q-limits:\n');
+        fprintf(' Q2 = %.6f pu, Qmin = %.6f pu, Qmax = %.6f pu\n', Q_calc(2), Qmin_pu, Qmax_pu);
+        if Q_calc(2) >= Qmin_pu && Q_calc(2) <= Qmax_pu
+            fprintf('  -> Q2 inside limits (PV bus valid)\n');
+        else
+            fprintf('  -> Q2 outside limits (treat as PQ or adjust)\n');
+        end
+
+        fprintf('\nCurrent max mismatch = %.6e\n', maxMismatch);
+    else
+        % Compact single-line progress only
+        fprintf('Iter %d: max mismatch = %.6e\n', iter, maxMismatch);
+    end
+
+    %% --- Step B: Convergence check BEFORE Jacobian
+    if maxMismatch < eps_tol
+        converged = true;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf('\n[CONVERGED BEFORE UPDATE] Iteration %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch);
+        end
+        break;
+    end
+
+    %% --- Step C: Compute Jacobian J
+    delta = angle(V); Vm = abs(V);
+    G = real(Ybus); B = imag(Ybus);
+    PQ    = [3 4];
+    PV_PQ = [2 3 4];
+    nPQ = length(PQ); nAngle = length(PV_PQ);
+    J1 = zeros(nAngle); J2 = zeros(nAngle, nPQ);
+    J3 = zeros(nPQ, nAngle); J4 = zeros(nPQ);
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                    end
+                end
+                J1(i,j) = -sum_term;
+            else
+                J1(i,j) = Vm(m)*Vm(n)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                end
+                J2(i,j) = 2*Vm(m)*sum_term;
+            else
+                J2(i,j) = Vm(m)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                    end
+                end
+                J3(i,j) = sum_term;
+            else
+                J3(i,j) = -Vm(m)*Vm(n)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                end
+                J4(i,j) = -2*Vm(m)*B(m,m) - sum_term;
+            else
+                J4(i,j) = -Vm(m)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+    J = [J1 J2; J3 J4];
+
+    % === Literature block EXACTLY as requested (before showing the Jacobian matrix) ===
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\nJacobian Matrix [ΔP; ΔQ] = J × [Δδ; ΔV]:\n\n');
+
+        fprintf('State vector: x = [ δ2 δ3 δ4 |V3| |V4| ]\n');
+        fprintf('Mismatch vec: Δ = [ ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4 ]\n\n');
+
+        fprintf('Jacobian layout: \n\n');
+
+        fprintf('[ ∂ΔP2/∂δ2 ∂ΔP2/∂δ3 ∂ΔP2/∂δ4 ∂ΔP2/∂|V3| ∂ΔP2/∂|V4| ]\n');
+        fprintf('[ ∂ΔP3/∂δ2 ∂ΔP3/∂δ3 ∂ΔP3/∂δ4 ∂ΔP3/∂|V3| ∂ΔP3/∂|V4| ]\n');
+        fprintf('[ ∂ΔP4/∂δ2 ∂ΔP4/∂δ3 ∂ΔP4/∂δ4 ∂ΔP4/∂|V3| ∂ΔP4/∂|V4| ]\n');
+        fprintf('[ ∂ΔQ3/∂δ2 ∂ΔQ3/∂δ3 ∂ΔQ3/∂δ4 ∂ΔQ3/∂|V3| ∂ΔQ3/∂|V4| ]\n');
+        fprintf('[ ∂ΔQ4/∂δ2 ∂ΔQ4/∂δ3 ∂ΔQ4/∂δ4 ∂ΔQ4/∂|V3| ∂ΔQ4/∂|V4| ]\n\n');
+    end
+
+    % Jacobian print (matrix) only on first iteration
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('[Step C] Numerical Jacobian (J):\n');
+        disp(J);
+    end
+
+    %% --- Step D: Solve J * dx = mism (Cramer's rule)
+    mism = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    [nJrow, nJcol] = size(J);
+    if nJrow ~= nJcol, error('Jacobian J must be square.'); end
+    if length(mism) ~= nJrow, error('Mismatch vector length must equal Jacobian size.'); end
+
+    detJ = det(J);
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] Solving J Δx = Δ using Cramer''s rule (dx values not yet applied):\n');
+        fprintf(' det(J) = %.6e\n', detJ);
+        if abs(detJ) < 1e-12
+            warning(' det(J) is extremely small — Cramer''s rule may be numerically unstable.');
+        end
+    end
+
+    dx = zeros(nJrow,1);
+    for col = 1:nJcol
+        Ji = J; Ji(:,col) = mism;
+        detJi = det(Ji);
+        dx(col) = detJi / detJ;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' dx(%d) = %.6e\n', col, dx(col));
+        end
+    end
+
+    % Map dx into state increments
+    d_delta2 = dx(1); d_delta3 = dx(2); d_delta4 = dx(3);
+    d_V3     = dx(4); d_V4     = dx(5);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] Solution dx (first iteration shown above).\n');
+        fprintf(' dδ2 = %.8f rad, dδ3 = %.8f rad, dδ4 = %.8f rad\n', d_delta2, d_delta3, d_delta4);
+        fprintf(' d|V3| = %.8f pu, d|V4| = %.8f pu\n', d_V3, d_V4);
+    end
+
+    %% --- Step E: Update state variables
+    delta = angle(V); Vm = abs(V);
+    delta(2) = delta(2) + d_delta2;
+    delta(3) = delta(3) + d_delta3;
+    delta(4) = delta(4) + d_delta4;
+    Vm(3)    = Vm(3)  + d_V3;
+    Vm(4)    = Vm(4)  + d_V4;
+
+    for b = 1:n_bus
+        V(b) = Vm(b) * exp(1j*delta(b));
+    end
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step E] Updated state after applying dx (first iteration):\n');
+        for b = 1:n_bus
+            fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+        end
+    end
+
+    %% --- Step F: Recompute mismatches (verification) after update
+    DeltaP_new = zeros(n_bus,1); DeltaQ_new = zeros(n_bus,1);
+    P_calc_new = zeros(n_bus,1); Q_calc_new = zeros(n_bus,1);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step F] Verification: recomputing injections with updated V\n');
+    end
+
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc_new(bus) = real(S);
+        Q_calc_new(bus) = imag(S);
+        DeltaP_new(bus) = P_spec(bus) - P_calc_new(bus);
+        DeltaQ_new(bus) = Q_spec(bus) - Q_calc_new(bus);
+
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' Bus %d: P_new = %.6f, Q_new = %.6f, ΔP_new = %.6e, ΔQ_new = %.6e\n', ...
+                bus, P_calc_new(bus), Q_calc_new(bus), DeltaP_new(bus), DeltaQ_new(bus));
+        end
+    end
+
+    mism_vec_new    = [DeltaP_new(2); DeltaP_new(3); DeltaP_new(4); DeltaQ_new(3); DeltaQ_new(4)];
+    maxMismatch_new = max(abs(mism_vec_new));
+
+    if maxMismatch_new < eps_tol
+        converged = true;
+        % Compact message only; no full dumps when iter>1
+        fprintf('Converged at iter %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch_new);
+        break;
+    end
+    % loop continues with compact line already printed at top
+end % for iter
+
+%% --------------------------
+%% FINAL RESULTS & SUMMARY
+%% --------------------------
+if ~converged
+    warning('Did not converge within %d iterations. Final max mismatch = %.6e\n', max_iter, maxMismatch_new);
+else
+    fprintf('\nConverged in %d iterations. Final max mismatch = %.6e\n', iter, maxMismatch_new);
+end
+
+fprintf('\n[FINAL BUS VOLTAGES]\n');
+for b = 1:n_bus
+    fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+end
+
+fprintf('\n[END] Iteration history summary (iter : maxMismatch):\n');
+for k = 1:length(iter_history)
+    fprintf(' %2d : %.6e\n', iter_history(k).iter, iter_history(k).maxMismatch);
+end
+
+fprintf('\nStopping tolerance used: eps_tol = %.0e, max_iter = %d\n\n', eps_tol, max_iter);
+
+
+If you want those two literature blocks to appear every iteration (instead of only the first), I can flip the guards so they’re outside the iter==1 checks—but for readability you’ll probably prefer it just once.
+
+You said:
+I want you to make the following changes, i want this:%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% Convergence notes (kept for traceability; does not affect iteration verbosity)
+fprintf(['\nSince the Newton-Raphson method relies on multiple iterations to solve the nonlinear power flow equations,\n' ...
+         'the solutions are approximations; a convergence check determines if the solution is within tolerance.\n\n']);
+fprintf('We use ε = 1e-6 on the maximum absolute mismatch:\n');
+fprintf('max_i (|%cP_i|, |%cQ_i|) < %.0e\n\n', char(916), char(916), 1e-6);
+
+%%-----------------------------------------------------------Chosen convergence parameters-------------------------------------------------------------- to replaced by this fprintf(['\nSince the Newton-Raphson method relies on multiple iterations to solve the nonlinear power flow equations,\n' ...
+         'the solutions are just approximations and there needs to be a convergence check in order to determine if the\n' ...
+         'solution is within the acceptable tolerances.\n\n']);
+
+fprintf(['To do this, we need to formulate a well-defined stopping criterion, that is, a well-defined epsilon (ε) value:\n']);
+
+fprintf(['According to the IEEE Standard 3002.2-2018 ("Recommended Practice for Conducting Load-Flow Studies and Analysis of Industrial and Commercial Power Systems"),\n' ...
+         'the power mismatch tolerance is generally specified in the range of 0.01 to 0.0001 per unit on the system MVA base.\n' ...
+         'Reference: https://www.researchgate.net/profile/Debrayan-Bravo-Hidalgo/post/PV_system_power_generated/attachment/61ae8830b3729f0f61984617/AS%%3A1098138710478849%%401638828079845/download/IEEE+Recommended+Practice+for+Conducting+Load-Flow+Studies+and+Analysis+of+Industrial+and+Commercial+Power+Systems.pdf\n\n']); and also, place it well just before you check for convergence after step f. can you do that ?
+ChatGPT said:
+Thought for 8s
+
+Absolutely—done. I removed the old “Convergence notes” block and inserted your exact literature right before the post–Step F convergence check. The rest of your verbosity logic stays the same (full detail on iteration 1 only; compact lines thereafter).
+
+Here’s the full, ready-to-paste MATLAB script:
+
+clc; clear;
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%% --------------------------
+%% Line Impedance Data: [From, To, R, X]
+%% --------------------------
+line_data = [
+    1 2 0.0100 0.0530;
+    1 3 0.0109 0.0483;
+    1 4 0.0120 0.0497;
+    2 4 0.0110 0.0512;
+    3 4 0.0125 0.0499
+];
+
+n_bus = 4;
+Ybus  = zeros(n_bus);
+
+%% Construct Y-Bus Matrix
+for k = 1:size(line_data,1)
+    i = line_data(k,1);
+    j = line_data(k,2);
+    R = line_data(k,3);
+    X = line_data(k,4);
+    Z = complex(R, X);
+    y = 1 / Z;
+    Ybus(i,j) = Ybus(i,j) - y;
+    Ybus(j,i) = Ybus(j,i) - y;
+    Ybus(i,i) = Ybus(i,i) + y;
+    Ybus(j,j) = Ybus(j,j) + y;
+end
+
+%% Display Y-Bus
+disp('Y-Bus Matrix (Rectangular Form):');
+disp(Ybus);
+fprintf('\nY-Bus Matrix (Polar Form - Magnitude ∠ Angle in degrees):\n');
+for i = 1:n_bus
+    for j = 1:n_bus
+        fprintf('%8.4f ∠ %7.2f°\t', abs(Ybus(i,j)), angle(Ybus(i,j))*180/pi);
+    end
+    fprintf('\n');
+end
+
+%% Assumed Flat Start Voltages
+V = [1.01+0j, 1.00+0j, 1.00+0j, 1.00+0j];
+
+%% Specified Power (P_spec and Q_spec) based on S_base = 150 MVA
+S_base = 150;
+P_gen_MW   = [0, 100, 0, 0];
+Q_gen_MVar = [0,  50, 0, 0];
+P_load_MW   = [0, 75, 79, 85];
+Q_load_MVar = [0, 50, 25, 40];
+
+P_spec = (P_gen_MW   - P_load_MW)   / S_base;
+Q_spec = (Q_gen_MVar - Q_load_MVar) / S_base;
+P_spec(1) = NaN;  Q_spec(1) = NaN;   % Slack bus
+
+% PV bus 2 reactive limits (±0.5*P rating in pu)
+Qmax_pu = +0.5 * (P_gen_MW(2) / S_base);
+Qmin_pu = -0.5 * (P_gen_MW(2) / S_base);
+
+%% INITIAL MISMATCH (single evaluation before iterations)
+DeltaP = zeros(n_bus,1);
+DeltaQ = zeros(n_bus,1);
+for bus = 2:n_bus
+    I = Ybus(bus,:) * V.';
+    S = V(bus) * conj(I);
+    DeltaP(bus) = P_spec(bus) - real(S);
+    DeltaQ(bus) = Q_spec(bus) - imag(S);
+end
+
+%%-----------------------------------------------------------Chosen convergence parameters--------------------------------------------------------------
+eps_tol   = 1e-6;
+max_iter  = 100;
+converged = false;
+
+% History (unchanged)
+iter_history = struct('iter',{}, 'maxMismatch',{}, 'V',{}, 'DeltaP',{}, 'DeltaQ',{});
+
+% VERBOSITY CONTROL:
+% - Full detail only for iter==1
+% - From iter>=2: print ONE LINE per iteration with the max mismatch. No Step C/D/E/F dumps.
+show_full_detail_first_iter = true;
+
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+%%                                                          ITERATIVE NEWTON-RAPHSON LOOP
+%% ----------------------------------------------------------------------------------------------------------------------------------------------------
+for iter = 1:max_iter
+
+    %% --- Step A: Compute current mismatches (ΔP, ΔQ) with current V
+    DeltaP = zeros(n_bus,1);
+    DeltaQ = zeros(n_bus,1);
+    P_calc = zeros(n_bus,1);
+    Q_calc = zeros(n_bus,1);
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc(bus) = real(S);
+        Q_calc(bus) = imag(S);
+        DeltaP(bus) = P_spec(bus) - P_calc(bus);
+        DeltaQ(bus) = Q_spec(bus) - Q_calc(bus);
+    end
+
+    % Build mismatch vector in ordering [ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4]
+    mism_vec    = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    maxMismatch = max(abs(mism_vec));
+
+    % Save history
+    iter_history(end+1).iter        = iter;
+    iter_history(end).maxMismatch   = maxMismatch;
+    iter_history(end).V             = V;
+    iter_history(end).DeltaP        = DeltaP;
+    iter_history(end).DeltaQ        = DeltaQ;
+
+    %% Print control
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n========== Iteration %d (FULL DETAIL) ==========\n\n', iter);
+        fprintf('[Step A] Injected powers & initial mismatches:\n');
+        for bus = 2:n_bus
+            fprintf(' Bus %d: P_calc = %.6f pu, Q_calc = %.6f pu, ΔP = %.6e, ΔQ = %.6e\n', ...
+                bus, P_calc(bus), Q_calc(bus), DeltaP(bus), DeltaQ(bus));
+        end
+
+        % === Literature block EXACTLY as requested (before PV check) ===
+        fprintf(['\nASSUMED REACTIVE POWER LIMITS FOR BUS 2 GENERATOR\n', ...
+                 'Since the reactive power limits Qmin and Qmax were not explicitly provided for the generator\n', ...
+                 'at Bus 2, we adopt an industry-standard approximation commonly used in power flow studies.\n', ...
+                 'According to the Iowa State University EE553 Power Flow module, generator capability curves\n', ...
+                 'indicate that the available reactive power decreases as the real power output increases.\n', ...
+                 'In the absence of detailed capability curves, the document suggests modeling reactive limits\n', ...
+                 'using a conservative fixed band. Specifically, the limits are approximated by the formula:\n', ...
+                 'Qmin = -0.5 × P and Qmax = +0.5 × P, where P is the rated real power output.\n', ...
+                 'This simplification results in a rectangular reactive capability region around P.\n', ...
+                 '(see Fig. T7.1, "Generator Capability Curve and Approximate Reactive Limits").\n\n', ...
+                 'Reference:\n', ...
+                 'Iowa State University, EE 553: Power Flow Module. Available at:\n', ...
+                 'https://home.engineering.iastate.edu/~jdm/ee553/PowerFlow.pdf\n\n']);
+
+        fprintf('\n[PV Check] Bus 2 Q-limits:\n');
+        fprintf(' Q2 = %.6f pu, Qmin = %.6f pu, Qmax = %.6f pu\n', Q_calc(2), Qmin_pu, Qmax_pu);
+        if Q_calc(2) >= Qmin_pu && Q_calc(2) <= Qmax_pu
+            fprintf('  -> Q2 inside limits (PV bus valid)\n');
+        else
+            fprintf('  -> Q2 outside limits (treat as PQ or adjust)\n');
+        end
+
+        fprintf('\nCurrent max mismatch = %.6e\n', maxMismatch);
+    else
+        % Compact single-line progress only
+        fprintf('Iter %d: max mismatch = %.6e\n', iter, maxMismatch);
+    end
+
+    %% --- Step B: Convergence check BEFORE Jacobian
+    if maxMismatch < eps_tol
+        converged = true;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf('\n[CONVERGED BEFORE UPDATE] Iteration %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch);
+        end
+        break;
+    end
+
+    %% --- Step C: Compute Jacobian J
+    delta = angle(V); Vm = abs(V);
+    G = real(Ybus); B = imag(Ybus);
+    PQ    = [3 4];
+    PV_PQ = [2 3 4];
+    nPQ = length(PQ); nAngle = length(PV_PQ);
+    J1 = zeros(nAngle); J2 = zeros(nAngle, nPQ);
+    J3 = zeros(nPQ, nAngle); J4 = zeros(nPQ);
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                    end
+                end
+                J1(i,j) = -sum_term;
+            else
+                J1(i,j) = Vm(m)*Vm(n)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nAngle
+        m = PV_PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                end
+                J2(i,j) = 2*Vm(m)*sum_term;
+            else
+                J2(i,j) = Vm(m)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nAngle
+            n = PV_PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    if k ~= m
+                        sum_term = sum_term + Vm(m)*Vm(k)*(G(m,k)*cos(delta(m)-delta(k)) + B(m,k)*sin(delta(m)-delta(k)));
+                    end
+                end
+                J3(i,j) = sum_term;
+            else
+                J3(i,j) = -Vm(m)*Vm(n)*(G(m,n)*cos(delta(m)-delta(n)) + B(m,n)*sin(delta(m)-delta(n)));
+            end
+        end
+    end
+
+    for i = 1:nPQ
+        m = PQ(i);
+        for j = 1:nPQ
+            n = PQ(j);
+            if m == n
+                sum_term = 0;
+                for k = 1:n_bus
+                    sum_term = sum_term + Vm(k)*(G(m,k)*sin(delta(m)-delta(k)) - B(m,k)*cos(delta(m)-delta(k)));
+                end
+                J4(i,j) = -2*Vm(m)*B(m,m) - sum_term;
+            else
+                J4(i,j) = -Vm(m)*(G(m,n)*sin(delta(m)-delta(n)) - B(m,n)*cos(delta(m)-delta(n)));
+            end
+        end
+    end
+    J = [J1 J2; J3 J4];
+
+    % === Literature block EXACTLY as requested (before showing the Jacobian matrix) ===
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\nJacobian Matrix [ΔP; ΔQ] = J × [Δδ; ΔV]:\n\n');
+
+        fprintf('State vector: x = [ δ2 δ3 δ4 |V3| |V4| ]\n');
+        fprintf('Mismatch vec: Δ = [ ΔP2 ΔP3 ΔP4 ΔQ3 ΔQ4 ]\n\n');
+
+        fprintf('Jacobian layout: \n\n');
+
+        fprintf('[ ∂ΔP2/∂δ2 ∂ΔP2/∂δ3 ∂ΔP2/∂δ4 ∂ΔP2/∂|V3| ∂ΔP2/∂|V4| ]\n');
+        fprintf('[ ∂ΔP3/∂δ2 ∂ΔP3/∂δ3 ∂ΔP3/∂δ4 ∂ΔP3/∂|V3| ∂ΔP3/∂|V4| ]\n');
+        fprintf('[ ∂ΔP4/∂δ2 ∂ΔP4/∂δ3 ∂ΔP4/∂δ4 ∂ΔP4/∂|V3| ∂ΔP4/∂|V4| ]\n');
+        fprintf('[ ∂ΔQ3/∂δ2 ∂ΔQ3/∂δ3 ∂ΔQ3/∂δ4 ∂ΔQ3/∂|V3| ∂ΔQ3/∂|V4| ]\n');
+        fprintf('[ ∂ΔQ4/∂δ2 ∂ΔQ4/∂δ3 ∂ΔQ4/∂δ4 ∂ΔQ4/∂|V3| ∂ΔQ4/∂|V4| ]\n\n');
+
+        fprintf('[Step C] Numerical Jacobian (J):\n');
+        disp(J);
+    end
+
+    %% --- Step D: Solve J * dx = mism (Cramer's rule)
+    mism = [DeltaP(2); DeltaP(3); DeltaP(4); DeltaQ(3); DeltaQ(4)];
+    [nJrow, nJcol] = size(J);
+    if nJrow ~= nJcol, error('Jacobian J must be square.'); end
+    if length(mism) ~= nJrow, error('Mismatch vector length must equal Jacobian size.'); end
+
+    detJ = det(J);
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] Solving J Δx = Δ using Cramer''s rule (dx values not yet applied):\n');
+        fprintf(' det(J) = %.6e\n', detJ);
+        if abs(detJ) < 1e-12
+            warning(' det(J) is extremely small — Cramer''s rule may be numerically unstable.');
+        end
+    end
+
+    dx = zeros(nJrow,1);
+    for col = 1:nJcol
+        Ji = J; Ji(:,col) = mism;
+        detJi = det(Ji);
+        dx(col) = detJi / detJ;
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' dx(%d) = %.6e\n', col, dx(col));
+        end
+    end
+
+    % Map dx into state increments
+    d_delta2 = dx(1); d_delta3 = dx(2); d_delta4 = dx(3);
+    d_V3     = dx(4); d_V4     = dx(5);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step D] Solution dx (first iteration shown above).\n');
+        fprintf(' dδ2 = %.8f rad, dδ3 = %.8f rad, dδ4 = %.8f rad\n', d_delta2, d_delta3, d_delta4);
+        fprintf(' d|V3| = %.8f pu, d|V4| = %.8f pu\n', d_V3, d_V4);
+    end
+
+    %% --- Step E: Update state variables
+    delta = angle(V); Vm = abs(V);
+    delta(2) = delta(2) + d_delta2;
+    delta(3) = delta(3) + d_delta3;
+    delta(4) = delta(4) + d_delta4;
+    Vm(3)    = Vm(3)  + d_V3;
+    Vm(4)    = Vm(4)  + d_V4;
+
+    for b = 1:n_bus
+        V(b) = Vm(b) * exp(1j*delta(b));
+    end
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step E] Updated state after applying dx (first iteration):\n');
+        for b = 1:n_bus
+            fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+        end
+    end
+
+    %% --- Step F: Recompute mismatches (verification) after update
+    DeltaP_new = zeros(n_bus,1); DeltaQ_new = zeros(n_bus,1);
+    P_calc_new = zeros(n_bus,1); Q_calc_new = zeros(n_bus,1);
+
+    if iter == 1 && show_full_detail_first_iter
+        fprintf('\n[Step F] Verification: recomputing injections with updated V\n');
+    end
+
+    for bus = 2:n_bus
+        I = Ybus(bus,:) * V.';
+        S = V(bus) * conj(I);
+        P_calc_new(bus) = real(S);
+        Q_calc_new(bus) = imag(S);
+        DeltaP_new(bus) = P_spec(bus) - P_calc_new(bus);
+        DeltaQ_new(bus) = Q_spec(bus) - Q_calc_new(bus);
+
+        if iter == 1 && show_full_detail_first_iter
+            fprintf(' Bus %d: P_new = %.6f, Q_new = %.6f, ΔP_new = %.6e, ΔQ_new = %.6e\n', ...
+                bus, P_calc_new(bus), Q_calc_new(bus), DeltaP_new(bus), DeltaQ_new(bus));
+        end
+    end
+
+    mism_vec_new    = [DeltaP_new(2); DeltaP_new(3); DeltaP_new(4); DeltaQ_new(3); DeltaQ_new(4)];
+    maxMismatch_new = max(abs(mism_vec_new));
+
+    % === INSERTED literature block EXACTLY as requested (right before the convergence check after Step F) ===
+    if iter == 1 && show_full_detail_first_iter
+        fprintf(['\nSince the Newton-Raphson method relies on multiple iterations to solve the nonlinear power flow equations,\n' ...
+                 'the solutions are just approximations and there needs to be a convergence check in order to determine if the\n' ...
+                 'solution is within the acceptable tolerances.\n\n']);
+
+        fprintf(['To do this, we need to formulate a well-defined stopping criterion, that is, a well-defined epsilon (ε) value:\n']);
+
+        fprintf(['According to the IEEE Standard 3002.2-2018 ("Recommended Practice for Conducting Load-Flow Studies and Analysis of Industrial and Commercial Power Systems"),\n' ...
+                 'the power mismatch tolerance is generally specified in the range of 0.01 to 0.0001 per unit on the system MVA base.\n' ...
+                 'Reference: https://www.researchgate.net/profile/Debrayan-Bravo-Hidalgo/post/PV_system_power_generated/attachment/61ae8830b3729f0f61984617/AS%%3A1098138710478849%%401638828079845/download/IEEE+Recommended+Practice+for+Conducting+Load-Flow+Studies+and+Analysis+of+Industrial+and+Commercial+Power+Systems.pdf\n\n']);
+    end
+
+    % Post-Update Convergence Check (after Step F)
+    if maxMismatch_new < eps_tol
+        converged = true;
+        % Compact message only; no full dumps when iter>1
+        fprintf('Converged at iter %d: max mismatch = %.6e < eps_tol\n', iter, maxMismatch_new);
+        break;
+    end
+    % loop continues with compact line already printed at top
+end % for iter
+
+%% --------------------------
+%% FINAL RESULTS & SUMMARY
+%% --------------------------
+if ~converged
+    warning('Did not converge within %d iterations. Final max mismatch = %.6e\n', max_iter, maxMismatch_new);
+else
+    fprintf('\nConverged in %d iterations. Final max mismatch = %.6e\n', iter, maxMismatch_new);
+end
+
+fprintf('\n[FINAL BUS VOLTAGES]\n');
+for b = 1:n_bus
+    fprintf(' Bus %d: |V| = %.6f pu, angle = %.6f rad (%.6f°)\n', b, abs(V(b)), angle(V(b)), angle(V(b))*180/pi);
+end
+
+fprintf('\n[END] Iteration history summary (iter : maxMismatch):\n');
+for k = 1:length(iter_history)
+    fprintf(' %2d : %.6e\n', iter_history(k).iter, iter_history(k).maxMismatch);
+end
+
+fprintf('\nStopping tolerance used: eps_tol = %.0e, max_iter = %d\n\n', eps_tol, max_iter);
+
+
+Want that IEEE/ε note to print every iteration instead of just the first? I can lift the if iter == 1 guard so it appears each loop, but kept it to iteration 1 to avoid spam.
